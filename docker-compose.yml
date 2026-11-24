@@ -1,0 +1,8 @@
+# TBD: database service not chosen yet
+services:
+  app:
+    build: .
+    environment:
+      PORT: ${APP_PORT}
+    ports:
+      - "${APP_PORT}:${APP_PORT}"
