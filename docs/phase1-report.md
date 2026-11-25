@@ -4,12 +4,18 @@
 
 | Member | Role |
 |--------|------|
-| [Name] | Requirements & Product Lead |
+| Mohamed Talaat Sayed | Requirements & Product Lead |
 | [Name] | Requirements & Behavioral Design Co-Lead |
 | [Name] | Architecture Lead |
 | [Name] | Quality & DevOps Lead |
 
-## Requirements
+## Project Summary
+This project seeks to implement a back-end solution for Pay-Link, a payment system for utility bills and independent vendors (Called agents in the project description).
+The back-end system should be able to:
+- Login the user to access services.
+- Allow user to perform payments to billers and vendors.
+- Record transactions in a ledger for each user and compare ledgers against data received from billers.
+- Contact with multiple different APIs and be ready to accommodate new APIs in development.
 
 ## Design
 
