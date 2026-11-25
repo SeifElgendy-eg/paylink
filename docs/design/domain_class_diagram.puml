@@ -1,0 +1,271 @@
+@startuml PayLink_Domain_Class_Diagram
+skinparam classAttributeIconSize 0
+skinparam linetype ortho
+skinparam nodesep 80
+skinparam ranksep 80
+skinparam packageStyle rectangle
+skinparam padding 4
+
+' ===========================
+' TOP ROW: CORE FLOW
+' ===========================
+package "Accounts & Wallet" {
+  class Account {
+    +id: UUID
+    +fullName: String
+    +phoneNumber: String
+    +email: String
+    +role: AccountRole
+    +verificationLevel: VerificationLevel
+    +isBlocked: Boolean
+    +blockedUntil: DateTime
+    +getDailyLimit(): Decimal
+    +block(until: DateTime): void
+    +unblock(): void
+  }
+
+  class Wallet {
+    +id: UUID
+    +currency: String = "EGP"
+    +getAvailableBalance(): Decimal
+    +getHeldBalance(): Decimal
+  }
+
+  class TopUp {
+    +id: UUID
+    +amount: Decimal
+    +method: TopUpMethod
+    +reference: String
+    +createdAt: DateTime
+  }
+
+  class LedgerEntry {
+    +id: UUID
+    +type: LedgerEntryType
+    +amount: Decimal
+    +reference: String
+    +createdAt: DateTime
+  }
+}
+
+package "Payment Processing" {
+  class Payment {
+    +id: UUID
+    +reference: String
+    +idempotencyKey: String
+    +billerInputData: Map<String, String>
+    +billAmount: Decimal
+    +serviceFee: Decimal
+    +totalAmount: Decimal
+    +status: PaymentStatus
+    +retryCount: Integer
+    +failureReason: String
+    +createdAt: DateTime
+    +updatedAt: DateTime
+    +transitionTo(nextStatus: PaymentStatus): void
+  }
+
+  class RefundRequest {
+    +id: UUID
+    +reason: String
+    +status: RefundRequestStatus
+    +requestedAt: DateTime
+    +decidedAt: DateTime
+  }
+}
+
+package "Biller Catalog" {
+  class Biller {
+    +id: UUID
+    +name: String
+    +code: String
+    +protocol: String
+    +isActive: Boolean
+  }
+
+  class BillerService {
+    +id: UUID
+    +name: String
+    +requiredFields: Map<String, String>
+    +minAmount: Decimal
+    +maxAmount: Decimal
+    +isActive: Boolean
+  }
+}
+
+' ===========================
+' BOTTOM ROW: SUPPORTING MODULES
+' ===========================
+package "Audit & Reconciliation" {
+  class AuditLog {
+    +id: UUID
+    +actorId: UUID
+    +action: String
+    +entityType: String
+    +entityId: UUID
+    +reason: String
+    +timestamp: DateTime
+  }
+
+  class ReconciliationReport {
+    +id: UUID
+    +settlementDate: Date
+    +totalMatched: Integer
+    +totalDiscrepancies: Integer
+    +generatedAt: DateTime
+  }
+
+  class ReconciliationDiscrepancy {
+    +id: UUID
+    +paymentReference: String
+    +payLinkStatus: PaymentStatus
+    +billerStatus: String
+    +amountDifference: Decimal
+    +resolved: Boolean
+  }
+}
+
+package "Notifications" {
+  class Notification {
+    +id: UUID
+    +channel: NotificationChannel
+    +recipient: String
+    +message: String
+    +status: NotificationStatus
+    +retryCount: Integer
+    +sentAt: DateTime
+  }
+}
+
+package "Fees & Commissions" {
+  class Commission {
+    +id: UUID
+    +rate: Decimal = 0.40
+    +amount: Decimal
+    +creditedAt: DateTime
+  }
+
+  class FeeRule {
+    +id: UUID
+    +feeType: FeeType
+    +fixedAmount: Decimal
+    +percentageRate: Decimal
+    +minFee: Decimal
+    +tierThreshold: Decimal
+    +tierAboveFee: Decimal
+    +calculateFee(amount: Decimal): Decimal
+  }
+
+  class Promotion {
+    +id: UUID
+    +startDate: DateTime
+    +endDate: DateTime
+    +isActive(now: DateTime): Boolean
+  }
+}
+
+' ===========================
+' ENUMS (COMPACT ROW)
+' ===========================
+together {
+  enum AccountRole {
+    CUSTOMER
+    AGENT
+    SUPPORT
+    ADMIN
+  }
+  enum VerificationLevel {
+    BASIC
+    VERIFIED
+  }
+  enum TopUpMethod {
+    SIMULATED_CARD
+    AGENT_CASH
+  }
+  enum PaymentStatus {
+    INITIATED
+    FUNDS_HELD
+    SENT_TO_BILLER
+    COMPLETED
+    FAILED
+    UNKNOWN
+    REJECTED
+    REFUNDED
+  }
+  enum RefundRequestStatus {
+    PENDING
+    APPROVED
+    REJECTED
+  }
+  enum LedgerEntryType {
+    TOP_UP
+    HOLD
+    RELEASE_HOLD
+    FINAL_CHARGE
+    REFUND
+    FEE_INCOME
+    COMMISSION
+  }
+  enum FeeType {
+    FIXED
+    PERCENTAGE
+    TIERED
+  }
+  enum NotificationChannel {
+    SMS
+    EMAIL
+    PUSH
+  }
+  enum NotificationStatus {
+    PENDING
+    SENT
+    FAILED
+    UNDELIVERED
+  }
+}
+
+' ===========================
+' LAYOUT ANCHORS (HIDDEN)
+' ===========================
+Account -[hidden]right- Payment
+Payment -[hidden]right- Biller
+Wallet -[hidden]right- TopUp
+Payment -[hidden]down- RefundRequest
+LedgerEntry -[hidden]down- AuditLog
+RefundRequest -[hidden]down- Notification
+BillerService -[hidden]down- FeeRule
+AuditLog -[hidden]down- AccountRole
+
+' ===========================
+' RELATIONSHIPS
+' ===========================
+Account "1" -- "1" Wallet : owns
+Wallet "1" *-- "0..*" LedgerEntry : records
+Wallet "1" -- "0..*" TopUp : funded by
+Account "0..1" -- "0..*" TopUp : collects cash as agent >
+TopUp "1" -- "1" LedgerEntry : generates >
+
+Account "1" -- "0..*" Payment : initiates >
+Account "0..1" -- "0..*" Payment : processes as agent >
+Account "1" -- "0..*" RefundRequest : requests >
+Account "0..1" -- "0..*" RefundRequest : reviews >
+Account "1" -- "0..*" AuditLog : performs >
+Account "1" -- "0..*" Notification : receives >
+
+Payment "1" -- "0..1" RefundRequest : subject of
+Payment "1" -- "0..*" LedgerEntry : generates >
+Payment "0..*" -- "1" BillerService : pays for >
+Payment "1" -- "0..1" Commission : earns >
+Payment "1" -- "0..*" Notification : triggers >
+
+Commission "0..*" -- "1" Account : credited to agent >
+
+Biller "1" *-- "1..*" BillerService : offers
+BillerService "1" -- "1" FeeRule : priced by >
+Biller "1" -- "0..*" Promotion : eligible for >
+
+Biller "1" -- "0..*" ReconciliationReport : settled in >
+ReconciliationReport "1" *-- "0..*" ReconciliationDiscrepancy : flags
+ReconciliationDiscrepancy "0..*" -- "0..1" Payment : references >
+
+@enduml

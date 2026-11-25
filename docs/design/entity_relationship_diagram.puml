@@ -1,0 +1,243 @@
+@startuml PayLink_ER_Diagram
+skinparam linetype ortho
+skinparam nodesep 130
+skinparam ranksep 50
+skinparam entity {
+  BackgroundColor #FAFAFA
+  BorderColor #444444
+}
+
+' ===========================
+' ACCOUNTS & WALLET
+' ===========================
+entity "accounts" as accounts {
+  *id : UUID <<PK>>
+  --
+  *full_name : VARCHAR(150)
+  *phone_number : VARCHAR(20) <<UK>>
+  *email : VARCHAR(150) <<UK>>
+  *role : VARCHAR(20)
+  *verification_level : VARCHAR(20)
+  *is_blocked : BOOLEAN
+  blocked_until : TIMESTAMP
+  *created_at : TIMESTAMP
+}
+
+entity "wallets" as wallets {
+  *id : UUID <<PK>>
+  --
+  *account_id : UUID <<FK, UK>>
+  *currency : CHAR(3)
+  *created_at : TIMESTAMP
+}
+
+entity "top_ups" as top_ups {
+  *id : UUID <<PK>>
+  --
+  *wallet_id : UUID <<FK>>
+  agent_account_id : UUID <<FK>>
+  *amount : DECIMAL(12,2)
+  *method : VARCHAR(30)
+  *reference : VARCHAR(100) <<UK>>
+  *created_at : TIMESTAMP
+}
+
+entity "ledger_entries" as ledger_entries {
+  *id : UUID <<PK>>
+  --
+  *wallet_id : UUID <<FK>>
+  payment_id : UUID <<FK>>
+  top_up_id : UUID <<FK>>
+  *type : VARCHAR(30)
+  *amount : DECIMAL(12,2)
+  *reference : VARCHAR(100)
+  *created_at : TIMESTAMP
+}
+
+' ===========================
+' PAYMENT PROCESSING
+' ===========================
+entity "payments" as payments {
+  *id : UUID <<PK>>
+  --
+  *customer_account_id : UUID <<FK>>
+  agent_account_id : UUID <<FK>>
+  *biller_service_id : UUID <<FK>>
+  *reference : VARCHAR(100) <<UK>>
+  *idempotency_key : VARCHAR(100) <<UK>>
+  *biller_input_data : JSONB
+  *bill_amount : DECIMAL(12,2)
+  *service_fee : DECIMAL(12,2)
+  *total_amount : DECIMAL(12,2)
+  *status : VARCHAR(20)
+  *retry_count : INT
+  failure_reason : TEXT
+  *created_at : TIMESTAMP
+  *updated_at : TIMESTAMP
+}
+
+entity "refund_requests" as refund_requests {
+  *id : UUID <<PK>>
+  --
+  *payment_id : UUID <<FK, UK>>
+  *requested_by_account_id : UUID <<FK>>
+  reviewed_by_account_id : UUID <<FK>>
+  *reason : TEXT
+  *status : VARCHAR(20)
+  *requested_at : TIMESTAMP
+  decided_at : TIMESTAMP
+}
+
+' ===========================
+' BILLER CATALOG
+' ===========================
+entity "billers" as billers {
+  *id : UUID <<PK>>
+  --
+  *name : VARCHAR(100)
+  *code : VARCHAR(50) <<UK>>
+  *protocol : VARCHAR(30)
+  *is_active : BOOLEAN
+}
+
+entity "biller_services" as biller_services {
+  *id : UUID <<PK>>
+  --
+  *biller_id : UUID <<FK>>
+  *name : VARCHAR(100)
+  *required_fields : JSONB
+  *min_amount : DECIMAL(12,2)
+  *max_amount : DECIMAL(12,2)
+  *is_active : BOOLEAN
+}
+
+' ===========================
+' FEES & COMMISSIONS
+' ===========================
+entity "fee_rules" as fee_rules {
+  *id : UUID <<PK>>
+  --
+  *biller_service_id : UUID <<FK, UK>>
+  *fee_type : VARCHAR(20)
+  fixed_amount : DECIMAL(12,2)
+  percentage_rate : DECIMAL(5,4)
+  min_fee : DECIMAL(12,2)
+  tier_threshold : DECIMAL(12,2)
+  tier_above_fee : DECIMAL(12,2)
+  *updated_at : TIMESTAMP
+}
+
+entity "promotions" as promotions {
+  *id : UUID <<PK>>
+  --
+  *biller_id : UUID <<FK>>
+  *start_date : TIMESTAMP
+  *end_date : TIMESTAMP
+}
+
+entity "commissions" as commissions {
+  *id : UUID <<PK>>
+  --
+  *payment_id : UUID <<FK, UK>>
+  *agent_account_id : UUID <<FK>>
+  *rate : DECIMAL(5,4)
+  *amount : DECIMAL(12,2)
+  *credited_at : TIMESTAMP
+}
+
+' ===========================
+' NOTIFICATIONS
+' ===========================
+entity "notifications" as notifications {
+  *id : UUID <<PK>>
+  --
+  *payment_id : UUID <<FK>>
+  *account_id : UUID <<FK>>
+  *channel : VARCHAR(20)
+  *recipient : VARCHAR(150)
+  *message : TEXT
+  *status : VARCHAR(20)
+  *retry_count : INT
+  sent_at : TIMESTAMP
+}
+
+' ===========================
+' AUDIT & RECONCILIATION
+' ===========================
+entity "audit_logs" as audit_logs {
+  *id : UUID <<PK>>
+  --
+  *actor_account_id : UUID <<FK>>
+  *action : VARCHAR(100)
+  *entity_type : VARCHAR(50)
+  *entity_id : UUID
+  *reason : TEXT
+  *created_at : TIMESTAMP
+}
+
+entity "reconciliation_reports" as reconciliation_reports {
+  *id : UUID <<PK>>
+  --
+  *biller_id : UUID <<FK>>
+  *settlement_date : DATE
+  *total_matched : INT
+  *total_discrepancies : INT
+  *generated_at : TIMESTAMP
+}
+
+entity "reconciliation_discrepancies" as reconciliation_discrepancies {
+  *id : UUID <<PK>>
+  --
+  *report_id : UUID <<FK>>
+  payment_id : UUID <<FK>>
+  *payment_reference : VARCHAR(100)
+  *paylink_status : VARCHAR(20)
+  *biller_status : VARCHAR(50)
+  *amount_difference : DECIMAL(12,2)
+  *resolved : BOOLEAN
+}
+
+' ===========================
+' LAYOUT ANCHORS (HIDDEN)
+' ===========================
+accounts -[hidden]right- payments
+payments -[hidden]right- billers
+wallets -[hidden]right- top_ups
+payments -[hidden]down- refund_requests
+ledger_entries -[hidden]down- audit_logs
+refund_requests -[hidden]down- notifications
+biller_services -[hidden]down- fee_rules
+
+' ===========================
+' RELATIONSHIPS
+' ===========================
+accounts ||--|| wallets : owns
+wallets ||--o{ ledger_entries : records
+wallets ||--o{ top_ups : funded_by
+accounts |o--o{ top_ups : collects_cash
+top_ups ||--|| ledger_entries : generates
+
+accounts ||--o{ payments : initiates
+accounts |o--o{ payments : processes_as_agent
+accounts ||--o{ refund_requests : requests
+accounts |o--o{ refund_requests : reviews
+accounts ||--o{ audit_logs : performs
+accounts ||--o{ notifications : receives
+
+payments ||--o| refund_requests : subject_of
+payments ||--o{ ledger_entries : generates
+biller_services ||--o{ payments : paid_through
+payments ||--o| commissions : earns
+payments ||--o{ notifications : triggers
+
+accounts ||--o{ commissions : credited_to
+
+billers ||--|{ biller_services : offers
+biller_services ||--|| fee_rules : priced_by
+billers ||--o{ promotions : eligible_for
+
+billers ||--o{ reconciliation_reports : settled_in
+reconciliation_reports ||--o{ reconciliation_discrepancies : flags
+payments |o--o{ reconciliation_discrepancies : referenced_by
+
+@enduml

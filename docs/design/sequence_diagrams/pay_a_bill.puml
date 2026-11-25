@@ -1,0 +1,92 @@
+@startuml PayLink_Seq_Pay_Bill
+autonumber
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+
+actor "Customer / Agent" as User
+participant "Payment Processing" as Pay
+participant "Fees & Commissions" as Fees
+participant "Fraud Checks" as Fraud
+participant "Accounts & Wallet" as Wallet
+participant "Biller Integration\n(Adapter)" as Biller
+participant "Audit Log" as Audit
+participant "Notifications" as Notif
+
+User -> Pay : POST /payments (idempotencyKey, billerServiceId, inputData, amount)
+
+Pay -> Pay : Check idempotencyKey
+break Duplicate idempotencyKey
+  Pay --> User : Return original payment result
+end
+
+Pay -> Fees : calculateFee(billerServiceId, amount)
+Fees --> Pay : serviceFee (checks active Promotion)
+
+Pay -> Pay : Create Payment (status = INITIATED)
+
+Pay -> Fraud : validate(accountId, totalAmount)
+note right of Fraud
+  Checks: blocked status,
+  velocity (>5 in 60s),
+  daily & single limits
+end note
+
+break Fraud check fails
+  Fraud --> Pay : Rejected (reason)
+  Pay -> Pay : transitionTo(REJECTED)
+  Pay --> User : 400 Rejected (reason)
+end
+Fraud --> Pay : Approved
+
+Pay -> Wallet : holdFunds(walletId, totalAmount, paymentRef)
+Wallet -> Wallet : Compute available balance from LedgerEntries
+
+break Insufficient funds
+  Wallet --> Pay : InsufficientFundsError
+  Pay -> Pay : transitionTo(REJECTED)
+  Pay --> User : 400 Insufficient funds
+end
+
+Wallet -> Wallet : Insert LedgerEntry (type = HOLD, -totalAmount)
+Wallet --> Pay : Hold confirmed
+Pay -> Pay : transitionTo(FUNDS_HELD)
+
+Pay -> Pay : transitionTo(SENT_TO_BILLER)
+Pay -> Biller : submitPayment(paymentRef, inputData, billAmount)
+
+alt Biller confirms (within 10s)
+  Biller --> Pay : Confirmed
+  Pay -> Pay : transitionTo(COMPLETED)
+  Pay -> Wallet : finalizeCharge(walletId, totalAmount, serviceFee)
+  Wallet -> Wallet : Insert LedgerEntry (FINAL_CHARGE)
+  Wallet -> Wallet : Insert LedgerEntry (FEE_INCOME)
+  opt Processed by Agent
+    Pay -> Fees : calculateCommission(serviceFee)
+    Fees --> Pay : commissionAmount (40%)
+    Pay -> Wallet : creditAgent(agentWalletId, commissionAmount)
+    Wallet -> Wallet : Insert LedgerEntry (COMMISSION)
+  end
+  Pay -> Audit : log(actorId, "PAYMENT_COMPLETED", paymentId, reason)
+  Pay ->> Notif : sendAsync(customerId, SMS + PUSH, "Payment successful")
+  Pay --> User : 200 Payment Completed
+
+else Biller refuses
+  Biller --> Pay : Refused (errorCode)
+  Pay -> Pay : transitionTo(FAILED, failureReason)
+  ref over Pay, Wallet, Audit, Notif
+    Refund a Failed Payment (Diagram 2)
+  end ref
+  Pay --> User : 422 Payment Failed (reason)
+
+else Timeout (> 10s)
+  Biller --x Pay : Timeout
+  Pay -> Pay : transitionTo(UNKNOWN)
+  note right of Pay
+    Money stays HELD.
+    Scheduled for retry at 1, 5, 15 min
+    (or nightly reconciliation).
+  end note
+  Pay -> Audit : log(system, "PAYMENT_UNKNOWN", paymentId, "Biller timeout")
+  Pay --> User : 202 Payment Processing (status = UNKNOWN)
+end
+@enduml
