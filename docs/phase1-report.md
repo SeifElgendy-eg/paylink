@@ -6,7 +6,7 @@
 |--------|------|
 | Mohamed Talaat Sayed | Requirements & Product Lead |
 | [Name] | Requirements & Behavioral Design Co-Lead |
-| [Name] | Architecture Lead |
+| [Marwan Mohammed Hassan] | Architecture Lead |
 | [Name] | Quality & DevOps Lead |
 
 ## Project Summary
