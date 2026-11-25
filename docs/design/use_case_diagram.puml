@@ -1,0 +1,100 @@
+@startuml
+left to right direction
+skinparam shadowing false
+skinparam linetype polyline
+skinparam nodesep 25
+skinparam ranksep 90
+
+' Primary Actors (Left - Rank 0)
+actor "Customer" as Customer
+actor "Agent" as Agent
+actor "Support Employee" as Support
+actor "Admin" as Admin
+
+' Secondary / External Actors (Right - Rank 4)
+actor "Notification Provider" as NotifProvider
+actor "Biller" as Biller
+actor "System Scheduler" as Scheduler
+
+rectangle "PayLink System" {
+  ' Customer Exclusive & Shared Use Cases
+  usecase "UC-01: Register Account" as UC01
+  usecase "UC-19: Request Refund for Completed Payment" as UC19
+  usecase "UC-03: View Wallet Balance & Transaction History" as UC03
+  usecase "UC-04: Top Up Wallet" as UC04
+  usecase "UC-06: View Billers & Input Fields" as UC06
+  usecase "UC-09: Run Bill Inquiry" as UC09
+  usecase "UC-10: Pay Bill from Wallet" as UC10
+
+  ' Agent Use Cases
+  usecase "UC-11: Pay Bill on Behalf of Customer" as UC11
+  usecase "UC-14: Credit Agent Commission" as UC14
+
+  ' Included & Extended Payment Use Cases (Rightmost System Column - Rank 3)
+  usecase "UC-17: Send Customer Notifications" as UC17
+  usecase "UC-12: Evaluate Fraud & Limit Rules" as UC12
+  usecase "UC-13: Calculate Service Fee & Promotion" as UC13
+  usecase "UC-15: Process Async Biller Callback" as UC15
+  usecase "UC-16: Re-query Unknown Payment" as UC16
+
+  ' Support Employee Use Cases
+  usecase "UC-02: Upgrade to Verified Level" as UC02
+  usecase "UC-05: Block / Unblock Account" as UC05
+  usecase "UC-18: Search Payment & Full History" as UC18
+  usecase "UC-20: Approve / Reject Refund Request" as UC20
+  usecase "UC-21: Run Nightly Settlement Reconciliation" as UC21
+
+  ' Admin Use Cases
+  usecase "UC-07: Manage Billers & Services" as UC07
+  usecase "UC-08: Configure Fees, Promotions & Limits" as UC08
+  usecase "UC-22: View Daily Totals & Failure Report" as UC22
+}
+
+' Primary Actor Associations (Rank 0 -> Rank 1/2)
+Customer --> UC01
+Customer --> UC19
+Customer --> UC03
+Customer --> UC04
+Customer --> UC06
+Customer --> UC09
+Customer --> UC10
+Customer --> UC02
+
+Agent --> UC03
+Agent --> UC04
+Agent --> UC06
+Agent --> UC09
+Agent --> UC11
+
+Support --> UC02
+Support --> UC20
+Support --> UC21
+Support --> UC05
+Support --> UC18
+
+Admin --> UC22
+Admin --> UC07
+Admin --> UC08
+
+' UML <<include>> and <<extend>> Relationships
+UC09 ...> UC13 : <<include>>
+UC10 ..> UC17 : <<include>>
+UC10 ..> UC12 : <<include>>
+UC10 ..> UC13 : <<include>>
+UC11 ..> UC10 : <<include>>
+UC11 ..> UC14 : <<include>>
+UC10 <.. UC15 : <<extend>>
+UC10 <.. UC16 : <<extend>>
+
+' Secondary / External Actor Associations (Rank 1..3 -> Rank 4)
+UC17 --> NotifProvider
+
+UC09 --> Biller
+UC10 --> Biller
+UC15 --> Biller
+UC16 --> Biller
+UC21 --> Biller
+
+UC16 --> Scheduler
+UC21 --> Scheduler
+@enduml
