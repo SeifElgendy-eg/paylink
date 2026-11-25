@@ -1,0 +1,60 @@
+@startuml
+skinparam shadowing false
+skinparam linetype polyline
+skinparam nodesep 35
+skinparam ranksep 65
+
+state Initiated
+state FundsHeld
+state Rejected
+state SentToBiller
+state Completed
+state Failed
+state Unknown
+state Refunded
+
+Initiated : Validate idempotency key and request payload
+Initiated : Evaluate FraudRule chain and Wallet available balance
+
+FundsHeld : Reserve total (bill amount + service fee) in held balance
+FundsHeld : Persist hold LedgerEntry and AuditLog
+
+SentToBiller : Dispatch request via Biller adapter with unique reference
+SentToBiller : Enforce 10s timeout for live billers
+
+Unknown : Keep funds held; inform Customer payment is still processing
+Unknown : Re-query Biller at 1, 5, and 15 min, then await Reconciliation
+
+Failed : Record Biller error code or Reconciliation non-payment result
+Failed : Trigger held-funds release workflow
+
+Completed : Final state — finalize charge LedgerEntry and fee income
+Completed : Credit Agent commission (40% of fee if applicable), write AuditLog, send Notification
+
+Rejected : Final state — no funds held and no LedgerEntry created
+Rejected : Return clear FraudRule or insufficient-funds rejection reason
+
+Refunded : Final state — release held funds to Wallet via LedgerEntry
+Refunded : Write AuditLog and send failure/refund Notification
+
+[*] --> Initiated : Payment request received
+Initiated --> FundsHeld : Fraud checks pass and wallet has enough funds
+Initiated --> Rejected : Fraud check fails or funds are insufficient
+FundsHeld --> SentToBiller : Request sent to biller
+SentToBiller --> Completed : Biller confirms
+SentToBiller --> Failed : Biller refuses
+SentToBiller --> Unknown : No answer within the timeout (10s)
+Unknown --> Completed : Biller later confirms (callback, retry, or settlement file)
+Unknown --> Failed : Biller later refuses, or reconciliation finds no payment
+Failed --> Refunded : Hold released to the wallet
+
+Completed --> [*]
+Rejected --> [*]
+Refunded --> [*]
+
+note right of Unknown
+  Invariant: Unknown NEVER transitions
+  directly to Refunded. Held funds are
+  returned only via Unknown -> Failed -> Refunded.
+end note
+@enduml

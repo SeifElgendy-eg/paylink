@@ -5,7 +5,7 @@
 | Member | Role |
 |--------|------|
 | Mohamed Talaat Sayed | Requirements & Product Lead |
-| [Name] | Requirements & Behavioral Design Co-Lead |
+| Tameer Saeed | Requirements & Behavioral Design Co-Lead |
 | [Marwan Mohammed Hassan] | Architecture Lead |
 | [Name] | Quality & DevOps Lead |
 

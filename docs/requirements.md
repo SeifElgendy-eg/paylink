@@ -48,6 +48,42 @@
 
 ---
 
+### NFR-1: Correctness — Concurrency & Idempotency Integrity
+- **Quality Category:** `Correctness`
+- **Target Metric:** **0 double charges** and **0 negative `Wallet` balances** across all concurrent payment, duplicate client request, and duplicate biller callback test scenarios.
+- **Architectural & Design Mechanism:** `Accounts and Wallet` enforces append-only `LedgerEntry` records (deriving available and held `Wallet` balances strictly from ledger sums rather than direct balance overwrites), exact decimal monetary types (never floating point), and atomic database-level locking/concurrency control on simultaneous wallet deductions (Hard Case #4). `Payment Processing` and `Biller Integration` enforce idempotency key deduplication on repeated client payment requests (Hard Case #1) and duplicate asynchronous `Biller` callbacks such as `TopUpNet` (Hard Case #6), while restricting `Payment` lifecycle updates strictly to valid Section 2.5 transitions (`Initiated`, `FundsHeld`, `Rejected`, `SentToBiller`, `Completed`, `Failed`, `Unknown`, `Refunded`).
+- **Verification Method:** Automated concurrency stress tests submitting simultaneous payment requests exceeding a single `Wallet`'s available balance (verifying exactly one payment proceeds while the other transitions `Initiated` $\rightarrow$ `Rejected` with a non-negative balance) and idempotency integration tests replaying identical payment requests and duplicate `TopUpNet` `"success"` callbacks in the automated test suite.
+
+### NFR-2: Performance — Sustained Payment Throughput
+- **Quality Category:** `Performance`
+- **Target Metric:** Sustained throughput of **100 payments per second for 1 minute (6,000 payments total)** against the mock billers (`ElectroCo`, `AquaCo`, `TopUpNet`) with **0 crashes**, **0 connection pool exhaustion errors**, and **0 balance corruptions**.
+- **Architectural & Design Mechanism:** `Payment Processing`, `Accounts and Wallet`, `Fraud Checks`, `Fees and Commissions`, and `Biller Integration` utilize pooled relational database connections, non-blocking/pooled HTTP clients, indexed `Payment` reference/idempotency and `LedgerEntry` queries, and asynchronous offloading of `Notifications` so high-throughput payment execution does not stall on secondary side effects.
+- **Verification Method:** Automated 60-second load/benchmark test script executed against the containerized PayLink stack (`docker compose` running the backend application, relational database, and mock billers), measuring sustained throughput (requests/sec), error rate, latency distribution, and post-run `Wallet` vs. `LedgerEntry` balance integrity.
+
+### NFR-3: Resilience — Biller & External Provider Fault Isolation
+- **Quality Category:** `Resilience`
+- **Target Metric:** **100% availability of unaffected billers (0 cross-biller cascade failures)** during a single-biller outage, a strict **10-second timeout** cutoff for live biller calls (transitioning timed-out payments to `Unknown` with status re-queries at **1, 5, and 15 minutes** before `Reconciliation`), and **0 failed or rolled-back `Completed` payments** when the `Notifications` / SMS provider is down.
+- **Architectural & Design Mechanism:** `Biller Integration` isolates each `Biller` inside an independent per-biller adapter with enforced 10-second HTTP timeouts so a slow or failing biller cannot block other billers (Hard Case #2), while scheduled retry logic re-queries `Unknown` payments at 1, 5, and 15 minutes. `Notifications` executes asynchronously from `Payment Processing` with up to 3 delivery retries before marking a failed `Notification` as `undelivered`, ensuring an SMS/email/push outage never delays, fails, or rolls back a `Completed` `Payment` (Hard Case #5).
+- **Verification Method:** Fault-injection integration tests configuring one mock biller (e.g., `ElectroCo`) to delay 12 seconds (`>10s` timeout) or return HTTP 500 while concurrently processing payments to healthy mock billers (`AquaCo`, `TopUpNet`), combined with a simulated SMS/notification provider outage test confirming uninterrupted `Payment` completion and `Notification` retry handling.
+
+### NFR-4: Modifiability — Isolated Biller Onboarding & API Evolution
+- **Quality Category:** `Modifiability`
+- **Target Metric:** Adding a new `Biller` (Hard Case #8) or absorbing a breaking biller API change (such as the Phase 2 `ElectroCo` v2 field renames, pounds-to-piasters conversion, and request signing) requires edits in **only 2 locations—the `Biller Integration` module and external configuration—with 0 files modified** across `Accounts and Wallet`, `Biller Catalog`, `Payment Processing`, `Fees and Commissions`, `Notifications`, `Fraud Checks`, and `Reconciliation`.
+- **Architectural & Design Mechanism:** `Biller Integration` applies the Adapter and Factory patterns behind a stable internal biller contract, encapsulating protocol formats (REST/JSON, SOAP/XML, async callbacks, batch CSV), payload field mapping, currency-unit translation, and request signing per `Biller`, while `FeeRule`, `Promotion`, `FraudRule`, and biller endpoints reside in external configuration rather than hardcoded domain logic.
+- **Verification Method:** Git diff and pull-request file-touch audit conducted when onboarding a new mock `Biller` and when implementing the Phase 2 `ElectroCo` API v2 change request, verifying zero file diffs across all other 7 domain/extra modules alongside a fully passing regression test suite.
+
+### NFR-5: Auditability — Complete Immutable Financial & Admin Trail
+- **Quality Category:** `Auditability`
+- **Target Metric:** **100% of money movements** (top-ups, holds, final charges, service fee credits, agent commissions, and refunds) and **100% of administrative/support state changes** (biller updates, `FeeRule`/`Promotion`/`FraudRule` edits, account blocks/unblocks, and refund approvals) have a corresponding immutable `AuditLog` record capturing **who**, **when**, and **why**.
+- **Architectural & Design Mechanism:** `Accounts and Wallet`, `Payment Processing`, `Fees and Commissions`, `Biller Catalog`, and `Fraud Checks` persist append-only `AuditLog` records atomically within the same database transaction as every `LedgerEntry` or administrative/support mutation, with no update or delete endpoints or repository methods exposed for `AuditLog`.
+- **Verification Method:** Automated integration audit assertions comparing total persisted `LedgerEntry` records and exercised administrative/support mutations against `AuditLog` rows (confirming 1:1 coverage and non-null `who`, `when`, and `why` fields), paired with negative tests confirming attempts to update or delete `AuditLog` entries are rejected.
+
+### NFR-6: Testability — Automated CI Domain Line Coverage
+- **Quality Category:** `Testability`
+- **Target Metric:** At least **70% line coverage** on core domain logic, measured and enforced automatically in the **GitHub Actions CI pipeline** on every push and pull request.
+- **Architectural & Design Mechanism:** Core business logic across `Accounts and Wallet`, `Biller Catalog`, `Payment Processing`, `Fees and Commissions`, `Fraud Checks`, and `Reconciliation` is decoupled from HTTP transport, mock biller I/O, and persistence details through clear module interfaces and dependency injection, enabling fast deterministic unit tests alongside integration tests covering all 8 Section 2.7 hard cases.
+- **Verification Method:** Automated unit and integration test execution with coverage reporting configured in `.github/workflows/`, running on every push and pull request and failing or flagging the CI build if domain logic line coverage drops below `70%`.
+
 ## 3. System Modules (Minimum 6)
 
 * **Accounts and Wallet:** Customers, agents, verification levels, wallets, ledger entries, holds, top-ups, refunds
