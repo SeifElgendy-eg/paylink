@@ -17,8 +17,8 @@ Only Person 1 edits this file.
 - [x] Shared kernel: `Money`, `AppError`, config, `Clock`/`FixedClock`, events stubs
 - [x] Module folders + contract stubs (`WalletService`, `FeeService`, `FraudRuleChain`, `BillerAdapter`, `BillerResult`, `PaymentEvent`)
 - [x] Test fakes in `src/testing/` (`FakeWallet`, `FakeFees`, `AllowAllFraud`, `FakeBiller`) + `cairo_day_bounds`
-- [ ] Database migrations pushed to `migrations/` (from whoever built the DB) + Postgres in docker-compose
-- [ ] Gap migration if the DB is missing new-ER columns (see `migrations/README.md`)
+- [x] Database migrations pushed to `migrations/` (from whoever built the DB) + Postgres in docker-compose
+- [x] Gap migration if the DB is missing new-ER columns (see `migrations/README.md`) — not needed: every (P2) column is in the Step 0 migrations
 - [ ] JWT + role middleware (extractor that gives handlers `account_id` + `role`)
 - [ ] Idempotency-Key middleware / extractor (with `request_hash`)
 - [ ] Test helpers: `test_app(pool)`, `create_account(role, level)`, `top_up(account, amount)`, `login_token(account)`
@@ -59,6 +59,7 @@ Only Person 1 edits this file.
 - _(none yet)_
 
 ## Update log (newest first)
+- 2026-12-17 22:06 — Step 0 database (by Shade): full PostgreSQL 17 schema as 7 SQLx migrations, SYSTEM account + revenue wallet seed, Postgres in docker-compose + CI, `tests/database_schema.rs` (branch `step-0/database`) · next: JWT + role middleware
 - 2026-12-17 — Added test fakes, Cairo-day helper, ADR/pattern/report/demo templates. · next: migrations + JWT middleware
 - 2026-12-17 — Repo prepared: skeleton, shared kernel, module stubs, master prompt (`AGENTS.md`). · next: migrations + JWT middleware
 
@@ -66,3 +67,7 @@ Only Person 1 edits this file.
 
 | Date | Author | Stage | Tool and model | Prompt | Summary of answer | Verdict (accepted, fixed, rejected) and why |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-17 | Shade | Step 0 database | Claude Code, Claude Opus 5.5 | Build the full PostgreSQL 17 schema from the ER diagram as SQLx migrations (UUID keys, NUMERIC money, CHECKs matching the Rust enums, no stored balance, one timestamp per payment state, append-only audit trigger, indexes), TDD the constraints with `#[sqlx::test]` | 7 migrations + 8 schema tests (red then green), Postgres in compose and CI | Accepted: matches ER diagram and migrations/README checklist; tests green on a fresh DB |
+| 2026-12-17 | Shade | Step 0 database | Claude Code, Claude Opus 5.5 | How should the SYSTEM account be marked when AccountRole has no SYSTEM value? | Suggested fixed UUID with role ADMIN, blocked, unusable password | Fixed: changed to role CUSTOMER so the system account can never carry admin rights, even if a login bug let someone in |
+| 2026-12-17 | Shade | Step 0 database | Claude Code, Claude Opus 5.5 | fraud_rules.rule_type values differ between ER diagram (BLOCKED/SINGLE_LIMIT) and class diagram (BLOCKED_ACCOUNT/SINGLE_PAYMENT_LIMIT) | AI stopped and asked instead of guessing | Accepted class-diagram names, since Track 2 will turn that enum into Rust |
+| 2026-12-17 | Shade | Step 0 database | Claude Code, Claude Opus 5.5 | Run Postgres on host port 5432 | Port taken by a local system Postgres; AI proposed host port 5433 for local runs only | Accepted: committed config stays at 5432; local runs export DATABASE_URL with 5433 |

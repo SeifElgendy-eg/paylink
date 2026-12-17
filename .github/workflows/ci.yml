@@ -5,6 +5,22 @@ on: [push, pull_request]
 jobs:
   build-lint-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: paylink
+          POSTGRES_PASSWORD: paylink
+          POSTGRES_DB: paylink
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U paylink -d paylink"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgres://paylink:paylink@localhost:5432/paylink
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

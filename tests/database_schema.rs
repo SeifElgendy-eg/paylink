@@ -118,7 +118,10 @@ async fn same_customer_same_idempotency_key_is_rejected(pool: PgPool) {
         .await
         .unwrap();
     let duplicate = insert_payment(&pool, customer, service, "key-1", "INITIATED").await;
-    assert!(duplicate.is_err(), "same customer + same key must be rejected");
+    assert!(
+        duplicate.is_err(),
+        "same customer + same key must be rejected"
+    );
 }
 
 #[sqlx::test]
@@ -147,7 +150,10 @@ async fn invalid_payment_status_is_rejected(pool: PgPool) {
     let service = insert_biller_service(&pool).await;
 
     let result = insert_payment(&pool, customer, service, "key-1", "Funds_Held").await;
-    assert!(result.is_err(), "status must be one of the PaymentStatus values");
+    assert!(
+        result.is_err(),
+        "status must be one of the PaymentStatus values"
+    );
 }
 
 #[sqlx::test]
