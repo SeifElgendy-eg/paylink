@@ -176,7 +176,7 @@ entity "commissions" as commissions {
 entity "fraud_rules" as fraud_rules <<new>> {
   *id : UUID <<PK>>
   --
-  *rule_type : VARCHAR(30) <<UK>>  (BLOCKED / VELOCITY / SINGLE_LIMIT / DAILY_LIMIT)
+  *rule_type : VARCHAR(30) <<UK>>  (BLOCKED_ACCOUNT / VELOCITY / SINGLE_PAYMENT_LIMIT / DAILY_LIMIT)
   *chain_order : SMALLINT
   *is_enabled : BOOLEAN
   min_amount : DECIMAL(12,2)  (single: 5)

@@ -26,7 +26,7 @@ CREATE TABLE top_ups (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     wallet_id        UUID          NOT NULL REFERENCES wallets (id),
     agent_account_id UUID          REFERENCES accounts (id),
-    amount           NUMERIC(12,2) NOT NULL,
+    amount           NUMERIC(12,2) NOT NULL CHECK (amount > 0),
     method           VARCHAR(30)   NOT NULL
         CHECK (method IN ('SIMULATED_CARD', 'AGENT_CASH')),
     reference        VARCHAR(100)  NOT NULL UNIQUE,

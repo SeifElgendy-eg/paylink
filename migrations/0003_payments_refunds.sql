@@ -11,9 +11,9 @@ CREATE TABLE payments (
     idempotency_key      VARCHAR(100)  NOT NULL,
     request_hash         CHAR(64)      NOT NULL,
     biller_input_data    JSONB         NOT NULL,
-    bill_amount          NUMERIC(12,2) NOT NULL,
-    service_fee          NUMERIC(12,2) NOT NULL,
-    total_amount         NUMERIC(12,2) NOT NULL,
+    bill_amount          NUMERIC(12,2) NOT NULL CHECK (bill_amount >= 0),
+    service_fee          NUMERIC(12,2) NOT NULL CHECK (service_fee >= 0),
+    total_amount         NUMERIC(12,2) NOT NULL CHECK (total_amount >= 0),
     status               VARCHAR(20)   NOT NULL
         CHECK (status IN ('INITIATED', 'FUNDS_HELD', 'SENT_TO_BILLER', 'COMPLETED',
                           'FAILED', 'UNKNOWN', 'REJECTED', 'REFUNDED')),
@@ -70,6 +70,11 @@ CREATE TABLE commissions (
 
 CREATE INDEX commissions_agent_account_id_idx ON commissions (agent_account_id);
 
+-- Sign rule: amount is always > 0; the direction comes from type.
+--   TOP_UP, REFUND, COMMISSION, FEE_INCOME  add to available
+--   HOLD                                    moves available -> held
+--   RELEASE_HOLD                            moves held -> available
+--   FINAL_CHARGE                            removes from held
 CREATE TABLE ledger_entries (
     id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     wallet_id         UUID          NOT NULL REFERENCES wallets (id),
@@ -79,7 +84,7 @@ CREATE TABLE ledger_entries (
     type              VARCHAR(30)   NOT NULL
         CHECK (type IN ('TOP_UP', 'HOLD', 'RELEASE_HOLD', 'FINAL_CHARGE',
                         'REFUND', 'FEE_INCOME', 'COMMISSION')),
-    amount            NUMERIC(12,2) NOT NULL,
+    amount            NUMERIC(12,2) NOT NULL CHECK (amount > 0),
     reference         VARCHAR(100)  NOT NULL,
     created_at        TIMESTAMPTZ   NOT NULL DEFAULT now()
 );

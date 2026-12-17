@@ -18,7 +18,7 @@ services:
   app:
     build: .
     environment:
-      PORT: ${APP_PORT}
+      APP_PORT: ${APP_PORT}
       DATABASE_URL: postgres://paylink:paylink@postgres:5432/paylink
     ports:
       - "${APP_PORT}:${APP_PORT}"

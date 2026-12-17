@@ -17,7 +17,8 @@ CREATE TABLE biller_services (
     required_fields JSONB         NOT NULL,
     min_amount      NUMERIC(12,2) NOT NULL,
     max_amount      NUMERIC(12,2) NOT NULL,
-    is_active       BOOLEAN       NOT NULL DEFAULT true
+    is_active       BOOLEAN       NOT NULL DEFAULT true,
+    CHECK (min_amount <= max_amount)
 );
 
 CREATE INDEX biller_services_biller_id_idx ON biller_services (biller_id);
@@ -39,7 +40,8 @@ CREATE TABLE promotions (
     id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     biller_id  UUID        NOT NULL REFERENCES billers (id),
     start_date TIMESTAMPTZ NOT NULL,
-    end_date   TIMESTAMPTZ NOT NULL
+    end_date   TIMESTAMPTZ NOT NULL,
+    CHECK (end_date > start_date)
 );
 
 CREATE INDEX promotions_biller_id_idx ON promotions (biller_id);
@@ -48,7 +50,7 @@ CREATE TABLE fraud_rules (
     id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     rule_type            VARCHAR(30)   NOT NULL UNIQUE
         CHECK (rule_type IN ('BLOCKED_ACCOUNT', 'VELOCITY', 'SINGLE_PAYMENT_LIMIT', 'DAILY_LIMIT')),
-    chain_order          SMALLINT      NOT NULL,
+    chain_order          SMALLINT      NOT NULL UNIQUE,
     is_enabled           BOOLEAN       NOT NULL DEFAULT true,
     min_amount           NUMERIC(12,2),
     max_amount           NUMERIC(12,2),

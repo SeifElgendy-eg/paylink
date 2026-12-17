@@ -13,10 +13,15 @@ pub mod routes;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
-use uuid::Uuid;
+use uuid::{Uuid, uuid};
 
 use crate::shared::error::AppResult;
 use crate::shared::money::Money;
+
+/// SYSTEM account seeded by the migrations; fee income and commissions are booked to it.
+pub const SYSTEM_ACCOUNT_ID: Uuid = uuid!("00000000-0000-0000-0000-000000000001");
+/// The SYSTEM account's "PayLink revenue" wallet.
+pub const SYSTEM_WALLET_ID: Uuid = uuid!("00000000-0000-0000-0000-000000000002");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -36,6 +41,11 @@ pub enum VerificationLevel {
     Verified,
 }
 
+/// A ledger amount is always > 0 (enforced by a CHECK); the direction comes from the type:
+/// - `TopUp`, `Refund`, `Commission`, `FeeIncome`: add to available
+/// - `Hold`: moves available -> held
+/// - `ReleaseHold`: moves held -> available
+/// - `FinalCharge`: removes from held
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]

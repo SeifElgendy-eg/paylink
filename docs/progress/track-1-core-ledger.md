@@ -59,6 +59,7 @@ Only Person 1 edits this file.
 - _(none yet)_
 
 ## Update log (newest first)
+- 2026-12-17 22:10 — PR #3 review fixes (by Shade): ledger/top-up amounts > 0 with sign rule by type, payment amounts >= 0, biller service min <= max, promotion end > start, unique fraud chain_order, `SYSTEM_ACCOUNT_ID`/`SYSTEM_WALLET_ID` consts, compose APP_PORT fix · next: JWT + role middleware
 - 2026-12-17 22:06 — Step 0 database (by Shade): full PostgreSQL 17 schema as 7 SQLx migrations, SYSTEM account + revenue wallet seed, Postgres in docker-compose + CI, `tests/database_schema.rs` (branch `step-0/database`) · next: JWT + role middleware
 - 2026-12-17 — Added test fakes, Cairo-day helper, ADR/pattern/report/demo templates. · next: migrations + JWT middleware
 - 2026-12-17 — Repo prepared: skeleton, shared kernel, module stubs, master prompt (`AGENTS.md`). · next: migrations + JWT middleware
@@ -71,3 +72,4 @@ Only Person 1 edits this file.
 | 2026-12-17 | Shade | Step 0 database | Claude Code, Claude Opus 5.5 | How should the SYSTEM account be marked when AccountRole has no SYSTEM value? | Suggested fixed UUID with role ADMIN, blocked, unusable password | Fixed: changed to role CUSTOMER so the system account can never carry admin rights, even if a login bug let someone in |
 | 2026-12-17 | Shade | Step 0 database | Claude Code, Claude Opus 5.5 | fraud_rules.rule_type values differ between ER diagram (BLOCKED/SINGLE_LIMIT) and class diagram (BLOCKED_ACCOUNT/SINGLE_PAYMENT_LIMIT) | AI stopped and asked instead of guessing | Accepted class-diagram names, since Track 2 will turn that enum into Rust |
 | 2026-12-17 | Shade | Step 0 database | Claude Code, Claude Opus 5.5 | Run Postgres on host port 5432 | Port taken by a local system Postgres; AI proposed host port 5433 for local runs only | Accepted: committed config stays at 5432; local runs export DATABASE_URL with 5433 |
+| 2026-12-17 | Shade | Step 0 database (review) | Claude Code, Claude Opus 5.5 | Review fixes for PR #3: positive ledger amounts with direction from type, non-negative payment amounts, min <= max, end > start, unique chain_order, SYSTEM id consts, compose APP_PORT | 6 new schema tests (red), then constraints in the unmerged migrations (green) | Fixed: first version allowed negative/zero ledger amounts and left the sign rule implicit; reviewer required one explicit rule |
