@@ -198,3 +198,173 @@ async fn system_account_and_revenue_wallet_are_seeded(pool: PgPool) {
         .expect("SYSTEM account must exist");
     assert_eq!(role, "CUSTOMER");
 }
+
+async fn insert_ledger_entry(pool: &PgPool, amount: &str) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO ledger_entries (wallet_id, type, amount, reference)
+         VALUES ($1, 'TOP_UP', $2::numeric, 'schema-test') RETURNING id",
+    )
+    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(amount)
+    .fetch_one(pool)
+    .await
+}
+
+async fn insert_top_up(pool: &PgPool, amount: &str) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO top_ups (wallet_id, amount, method, reference)
+         VALUES ($1, $2::numeric, 'SIMULATED_CARD', $3) RETURNING id",
+    )
+    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(amount)
+    .bind(Uuid::new_v4().to_string())
+    .fetch_one(pool)
+    .await
+}
+
+async fn insert_payment_with_amounts(
+    pool: &PgPool,
+    customer: Uuid,
+    service: Uuid,
+    bill_amount: &str,
+    service_fee: &str,
+    total_amount: &str,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO payments (customer_account_id, biller_service_id, reference, idempotency_key,
+             request_hash, biller_input_data, bill_amount, service_fee, total_amount, status)
+         VALUES ($1, $2, $3, $3, repeat('a', 64), '{}', $4::numeric, $5::numeric, $6::numeric,
+             'INITIATED') RETURNING id",
+    )
+    .bind(customer)
+    .bind(service)
+    .bind(Uuid::new_v4().to_string())
+    .bind(bill_amount)
+    .bind(service_fee)
+    .bind(total_amount)
+    .fetch_one(pool)
+    .await
+}
+
+#[sqlx::test]
+async fn ledger_amount_must_be_positive(pool: PgPool) {
+    insert_ledger_entry(&pool, "10.00")
+        .await
+        .expect("positive amount is allowed");
+    assert!(
+        insert_ledger_entry(&pool, "0.00").await.is_err(),
+        "zero must be rejected"
+    );
+    assert!(
+        insert_ledger_entry(&pool, "-5.00").await.is_err(),
+        "negative must be rejected"
+    );
+}
+
+#[sqlx::test]
+async fn top_up_amount_must_be_positive(pool: PgPool) {
+    insert_top_up(&pool, "10.00")
+        .await
+        .expect("positive amount is allowed");
+    assert!(
+        insert_top_up(&pool, "0.00").await.is_err(),
+        "zero must be rejected"
+    );
+    assert!(
+        insert_top_up(&pool, "-5.00").await.is_err(),
+        "negative must be rejected"
+    );
+}
+
+#[sqlx::test]
+async fn payment_amounts_cannot_be_negative(pool: PgPool) {
+    let customer = insert_account(&pool, "01000000001", "a@example.com")
+        .await
+        .unwrap();
+    let service = insert_biller_service(&pool).await;
+
+    insert_payment_with_amounts(&pool, customer, service, "100.00", "0.00", "100.00")
+        .await
+        .expect("zero fee is allowed");
+    for (bill, fee, total) in [
+        ("-1.00", "0.00", "0.00"),
+        ("100.00", "-1.00", "99.00"),
+        ("100.00", "0.00", "-1.00"),
+    ] {
+        let result = insert_payment_with_amounts(&pool, customer, service, bill, fee, total).await;
+        assert!(
+            result.is_err(),
+            "negative amount ({bill}, {fee}, {total}) must be rejected"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn biller_service_min_must_not_exceed_max(pool: PgPool) {
+    let service = insert_biller_service(&pool).await;
+    let biller_id: Uuid = sqlx::query_scalar("SELECT biller_id FROM biller_services WHERE id = $1")
+        .bind(service)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let result = sqlx::query(
+        "INSERT INTO biller_services (biller_id, name, required_fields, min_amount, max_amount)
+         VALUES ($1, 'Backwards', '[]', 500.00, 100.00)",
+    )
+    .bind(biller_id)
+    .execute(&pool)
+    .await;
+    assert!(result.is_err(), "min_amount > max_amount must be rejected");
+}
+
+#[sqlx::test]
+async fn promotion_must_end_after_it_starts(pool: PgPool) {
+    let service = insert_biller_service(&pool).await;
+    let biller_id: Uuid = sqlx::query_scalar("SELECT biller_id FROM biller_services WHERE id = $1")
+        .bind(service)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let insert = |start: &'static str, end: &'static str| {
+        sqlx::query(
+            "INSERT INTO promotions (biller_id, start_date, end_date)
+             VALUES ($1, $2::timestamptz, $3::timestamptz)",
+        )
+        .bind(biller_id)
+        .bind(start)
+        .bind(end)
+        .execute(&pool)
+    };
+
+    insert("2026-12-01T00:00:00Z", "2026-12-31T00:00:00Z")
+        .await
+        .expect("end after start is allowed");
+    assert!(
+        insert("2026-12-31T00:00:00Z", "2026-12-01T00:00:00Z")
+            .await
+            .is_err(),
+        "end before start must be rejected"
+    );
+    assert!(
+        insert("2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z")
+            .await
+            .is_err(),
+        "end equal to start must be rejected"
+    );
+}
+
+#[sqlx::test]
+async fn fraud_rule_chain_order_is_unique(pool: PgPool) {
+    let insert = |rule_type: &'static str| {
+        sqlx::query("INSERT INTO fraud_rules (rule_type, chain_order) VALUES ($1, 1)")
+            .bind(rule_type)
+            .execute(&pool)
+    };
+
+    insert("BLOCKED_ACCOUNT").await.unwrap();
+    assert!(
+        insert("VELOCITY").await.is_err(),
+        "two rules with the same chain_order must be rejected"
+    );
+}
