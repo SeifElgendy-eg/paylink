@@ -6,6 +6,14 @@ skinparam entity {
   BackgroundColor #FAFAFA
   BorderColor #444444
 }
+skinparam entity {
+  BackgroundColor<<new>> #E9F7EC
+  BorderColor<<new>> #2E7D32
+}
+
+' Legend for Phase 2 changes:
+'   <<new>> table        = added in Phase 2 to close a gap
+'   field marked (P2)    = column added/changed in Phase 2
 
 ' ===========================
 ' ACCOUNTS & WALLET
@@ -16,11 +24,12 @@ entity "accounts" as accounts {
   *full_name : VARCHAR(150)
   *phone_number : VARCHAR(20) <<UK>>
   *email : VARCHAR(150) <<UK>>
+  *password_hash : VARCHAR(255)  (P2, gap 2: argon2 hash)
   *role : VARCHAR(20)
   *verification_level : VARCHAR(20)
   *is_blocked : BOOLEAN
-  blocked_until : TIMESTAMP
-  *created_at : TIMESTAMP
+  blocked_until : TIMESTAMPTZ
+  *created_at : TIMESTAMPTZ
 }
 
 entity "wallets" as wallets {
@@ -28,7 +37,7 @@ entity "wallets" as wallets {
   --
   *account_id : UUID <<FK, UK>>
   *currency : CHAR(3)
-  *created_at : TIMESTAMP
+  *created_at : TIMESTAMPTZ
 }
 
 entity "top_ups" as top_ups {
@@ -39,7 +48,7 @@ entity "top_ups" as top_ups {
   *amount : DECIMAL(12,2)
   *method : VARCHAR(30)
   *reference : VARCHAR(100) <<UK>>
-  *created_at : TIMESTAMP
+  *created_at : TIMESTAMPTZ
 }
 
 entity "ledger_entries" as ledger_entries {
@@ -48,10 +57,11 @@ entity "ledger_entries" as ledger_entries {
   *wallet_id : UUID <<FK>>
   payment_id : UUID <<FK>>
   top_up_id : UUID <<FK>>
+  refund_request_id : UUID <<FK>>  (P2)
   *type : VARCHAR(30)
   *amount : DECIMAL(12,2)
   *reference : VARCHAR(100)
-  *created_at : TIMESTAMP
+  *created_at : TIMESTAMPTZ
 }
 
 ' ===========================
@@ -64,16 +74,31 @@ entity "payments" as payments {
   agent_account_id : UUID <<FK>>
   *biller_service_id : UUID <<FK>>
   *reference : VARCHAR(100) <<UK>>
-  *idempotency_key : VARCHAR(100) <<UK>>
+  *idempotency_key : VARCHAR(100)  (UK with customer_account_id, P2)
+  *request_hash : CHAR(64)  (P2: same key + different body = 409)
   *biller_input_data : JSONB
   *bill_amount : DECIMAL(12,2)
   *service_fee : DECIMAL(12,2)
   *total_amount : DECIMAL(12,2)
   *status : VARCHAR(20)
-  *retry_count : INT
   failure_reason : TEXT
-  *created_at : TIMESTAMP
-  *updated_at : TIMESTAMP
+  .. biller result (P2, gap 4 — small fields, no raw payload) ..
+  biller_reference : VARCHAR(100) <<UK>>
+  biller_response_code : VARCHAR(30)
+  resolved_by : VARCHAR(20)  (DIRECT / CALLBACK / REQUERY / RECONCILIATION)
+  .. re-query schedule ..
+  *retry_count : SMALLINT
+  next_requery_at : TIMESTAMPTZ  (P2: scheduler picks rows where now() >= this)
+  .. lifecycle history (P2, gap 4 — one timestamp per state) ..
+  *initiated_at : TIMESTAMPTZ
+  funds_held_at : TIMESTAMPTZ
+  sent_to_biller_at : TIMESTAMPTZ
+  unknown_at : TIMESTAMPTZ
+  completed_at : TIMESTAMPTZ
+  failed_at : TIMESTAMPTZ
+  rejected_at : TIMESTAMPTZ
+  refunded_at : TIMESTAMPTZ
+  *updated_at : TIMESTAMPTZ
 }
 
 entity "refund_requests" as refund_requests {
@@ -83,9 +108,11 @@ entity "refund_requests" as refund_requests {
   *requested_by_account_id : UUID <<FK>>
   reviewed_by_account_id : UUID <<FK>>
   *reason : TEXT
+  approved_amount : DECIMAL(12,2)  (P2)
+  decision_reason : TEXT  (P2)
   *status : VARCHAR(20)
-  *requested_at : TIMESTAMP
-  decided_at : TIMESTAMP
+  *requested_at : TIMESTAMPTZ
+  decided_at : TIMESTAMPTZ
 }
 
 ' ===========================
@@ -97,6 +124,7 @@ entity "billers" as billers {
   *name : VARCHAR(100)
   *code : VARCHAR(50) <<UK>>
   *protocol : VARCHAR(30)
+  *adapter_key : VARCHAR(50)  (P2: e.g. "electroco_v2", picked by BillerFactory)
   *is_active : BOOLEAN
 }
 
@@ -112,7 +140,7 @@ entity "biller_services" as biller_services {
 }
 
 ' ===========================
-' FEES & COMMISSIONS
+' FEES, COMMISSIONS & FRAUD
 ' ===========================
 entity "fee_rules" as fee_rules {
   *id : UUID <<PK>>
@@ -124,15 +152,15 @@ entity "fee_rules" as fee_rules {
   min_fee : DECIMAL(12,2)
   tier_threshold : DECIMAL(12,2)
   tier_above_fee : DECIMAL(12,2)
-  *updated_at : TIMESTAMP
+  *updated_at : TIMESTAMPTZ
 }
 
 entity "promotions" as promotions {
   *id : UUID <<PK>>
   --
   *biller_id : UUID <<FK>>
-  *start_date : TIMESTAMP
-  *end_date : TIMESTAMP
+  *start_date : TIMESTAMPTZ
+  *end_date : TIMESTAMPTZ
 }
 
 entity "commissions" as commissions {
@@ -142,7 +170,23 @@ entity "commissions" as commissions {
   *agent_account_id : UUID <<FK>>
   *rate : DECIMAL(5,4)
   *amount : DECIMAL(12,2)
-  *credited_at : TIMESTAMP
+  *credited_at : TIMESTAMPTZ
+}
+
+entity "fraud_rules" as fraud_rules <<new>> {
+  *id : UUID <<PK>>
+  --
+  *rule_type : VARCHAR(30) <<UK>>  (BLOCKED / VELOCITY / SINGLE_LIMIT / DAILY_LIMIT)
+  *chain_order : SMALLINT
+  *is_enabled : BOOLEAN
+  min_amount : DECIMAL(12,2)  (single: 5)
+  max_amount : DECIMAL(12,2)  (single: 10,000)
+  basic_daily_limit : DECIMAL(12,2)  (5,000)
+  verified_daily_limit : DECIMAL(12,2)  (30,000)
+  max_count : SMALLINT  (velocity: 5)
+  window_seconds : INT  (velocity: 60)
+  block_minutes : INT  (velocity: 10)
+  *updated_at : TIMESTAMPTZ
 }
 
 ' ===========================
@@ -157,8 +201,9 @@ entity "notifications" as notifications {
   *recipient : VARCHAR(150)
   *message : TEXT
   *status : VARCHAR(20)
-  *retry_count : INT
-  sent_at : TIMESTAMP
+  *retry_count : SMALLINT
+  next_retry_at : TIMESTAMPTZ  (P2)
+  sent_at : TIMESTAMPTZ
 }
 
 ' ===========================
@@ -167,12 +212,13 @@ entity "notifications" as notifications {
 entity "audit_logs" as audit_logs {
   *id : UUID <<PK>>
   --
-  *actor_account_id : UUID <<FK>>
+  actor_account_id : UUID <<FK>>  (P2: nullable for system actions)
+  *actor_type : VARCHAR(20)  (P2: USER / SYSTEM / BILLER)
   *action : VARCHAR(100)
   *entity_type : VARCHAR(50)
   *entity_id : UUID
   *reason : TEXT
-  *created_at : TIMESTAMP
+  *created_at : TIMESTAMPTZ
 }
 
 entity "reconciliation_reports" as reconciliation_reports {
@@ -180,9 +226,10 @@ entity "reconciliation_reports" as reconciliation_reports {
   --
   *biller_id : UUID <<FK>>
   *settlement_date : DATE
+  *source_file : VARCHAR(255)  (P2)
   *total_matched : INT
   *total_discrepancies : INT
-  *generated_at : TIMESTAMP
+  *generated_at : TIMESTAMPTZ
 }
 
 entity "reconciliation_discrepancies" as reconciliation_discrepancies {
@@ -195,6 +242,8 @@ entity "reconciliation_discrepancies" as reconciliation_discrepancies {
   *biller_status : VARCHAR(50)
   *amount_difference : DECIMAL(12,2)
   *resolved : BOOLEAN
+  resolved_by_account_id : UUID <<FK>>  (P2)
+  resolved_at : TIMESTAMPTZ  (P2)
 }
 
 ' ===========================
@@ -207,6 +256,7 @@ payments -[hidden]down- refund_requests
 ledger_entries -[hidden]down- audit_logs
 refund_requests -[hidden]down- notifications
 biller_services -[hidden]down- fee_rules
+fee_rules -[hidden]down- fraud_rules
 
 ' ===========================
 ' RELATIONSHIPS
@@ -221,11 +271,12 @@ accounts ||--o{ payments : initiates
 accounts |o--o{ payments : processes_as_agent
 accounts ||--o{ refund_requests : requests
 accounts |o--o{ refund_requests : reviews
-accounts ||--o{ audit_logs : performs
+accounts |o--o{ audit_logs : performs
 accounts ||--o{ notifications : receives
 
 payments ||--o| refund_requests : subject_of
 payments ||--o{ ledger_entries : generates
+refund_requests |o--o| ledger_entries : compensated_by
 biller_services ||--o{ payments : paid_through
 payments ||--o| commissions : earns
 payments ||--o{ notifications : triggers
@@ -239,5 +290,26 @@ billers ||--o{ promotions : eligible_for
 billers ||--o{ reconciliation_reports : settled_in
 reconciliation_reports ||--o{ reconciliation_discrepancies : flags
 payments |o--o{ reconciliation_discrepancies : referenced_by
+accounts |o--o{ reconciliation_discrepancies : resolves
 
+note bottom of payments
+  Gap 4 — payment history without a history table.
+  The lifecycle (section 2.5) is one-way: every state happens at most once,
+  so one nullable timestamp per state IS the full chronological history.
+  "Triggering event" = resolved_by; biller result = biller_response_code.
+  Money side of the story = ledger_entries (payment_id); who/why = audit_logs.
+  Support view (FR-20) = 1 payment row + its ledger rows + its audit rows.
+end note
+
+note bottom of fraud_rules
+  Gap 3 — limits live here, edited by Admin at runtime (FR-24).
+  FraudRuleChain reloads rows on each check (or short cache),
+  so no restart is needed. chain_order = order of the chain.
+end note
+
+note bottom of ledger_entries
+  Fee income and commissions need a wallet too:
+  seed one SYSTEM account + "PayLink revenue" wallet
+  in the first migration so wallet_id stays NOT NULL.
+end note
 @enduml

@@ -1,172 +1,337 @@
 @startuml PayLink_Domain_Class_Diagram
 skinparam classAttributeIconSize 0
 skinparam linetype ortho
-skinparam nodesep 80
-skinparam ranksep 80
+skinparam nodesep 70
+skinparam ranksep 70
 skinparam packageStyle rectangle
 skinparam padding 4
+skinparam class {
+  BackgroundColor<<trait>> #E8F1FB
+  BackgroundColor<<new>> #E9F7EC
+}
 
-' ===========================
-' TOP ROW: CORE FLOW
-' ===========================
-package "Accounts & Wallet" {
+' (P2) = added or changed in Phase 2.  <<trait>> = Rust trait (interface).
+
+' ============================================================
+' ACCOUNTS & WALLET
+' ============================================================
+package "accounts_wallet" {
   class Account {
-    +id: UUID
-    +fullName: String
-    +phoneNumber: String
+    +id: Uuid
+    +full_name: String
+    +phone_number: String
     +email: String
+    -password_hash: String  (P2)
     +role: AccountRole
-    +verificationLevel: VerificationLevel
-    +isBlocked: Boolean
-    +blockedUntil: DateTime
-    +getDailyLimit(): Decimal
-    +block(until: DateTime): void
-    +unblock(): void
+    +verification_level: VerificationLevel
+    +is_blocked: bool
+    +blocked_until: Option<DateTime>
+    +verify_password(raw: &str): bool  (P2)
+    +block(until: DateTime, reason: String)
+    +unblock(reason: String)
   }
 
   class Wallet {
-    +id: UUID
+    +id: Uuid
     +currency: String = "EGP"
-    +getAvailableBalance(): Decimal
-    +getHeldBalance(): Decimal
+    +available_balance(): Decimal
+    +held_balance(): Decimal
   }
 
   class TopUp {
-    +id: UUID
+    +id: Uuid
     +amount: Decimal
     +method: TopUpMethod
     +reference: String
-    +createdAt: DateTime
+    +created_at: DateTime
   }
 
   class LedgerEntry {
-    +id: UUID
-    +type: LedgerEntryType
+    +id: Uuid
+    +entry_type: LedgerEntryType
     +amount: Decimal
     +reference: String
-    +createdAt: DateTime
+    +created_at: DateTime
+  }
+
+  class JwtClaims <<new>> {
+    +sub: Uuid  (account_id)
+    +role: AccountRole
+    +exp: i64
   }
 }
 
-package "Payment Processing" {
+' ============================================================
+' PAYMENT PROCESSING  —  State pattern
+' ============================================================
+package "payment_processing" {
   class Payment {
-    +id: UUID
+    +id: Uuid
     +reference: String
-    +idempotencyKey: String
-    +billerInputData: Map<String, String>
-    +billAmount: Decimal
-    +serviceFee: Decimal
-    +totalAmount: Decimal
+    +idempotency_key: String
+    +request_hash: String  (P2)
+    +biller_input_data: Json
+    +bill_amount: Decimal
+    +service_fee: Decimal
+    +total_amount: Decimal
     +status: PaymentStatus
-    +retryCount: Integer
-    +failureReason: String
-    +createdAt: DateTime
-    +updatedAt: DateTime
-    +transitionTo(nextStatus: PaymentStatus): void
+    +failure_reason: Option<String>
+    +retry_count: u8
+    +next_requery_at: Option<DateTime>  (P2)
+    +biller_reference: Option<String>  (P2)
+    +biller_response_code: Option<String>  (P2)
+    +resolved_by: Option<ResolutionSource>  (P2)
+    +timeline: PaymentTimeline  (P2)
+    +transition_to(next: PaymentStatus, at: DateTime): Result<(), InvalidTransition>
+    +history(): Vec<(PaymentStatus, DateTime)>  (P2)
+  }
+
+  class PaymentTimeline <<new>> {
+    +initiated_at: DateTime
+    +funds_held_at: Option<DateTime>
+    +sent_to_biller_at: Option<DateTime>
+    +unknown_at: Option<DateTime>
+    +completed_at: Option<DateTime>
+    +failed_at: Option<DateTime>
+    +rejected_at: Option<DateTime>
+    +refunded_at: Option<DateTime>
+    +stamp(status: PaymentStatus, at: DateTime)
   }
 
   class RefundRequest {
-    +id: UUID
+    +id: Uuid
     +reason: String
+    +approved_amount: Option<Decimal>  (P2)
+    +decision_reason: Option<String>  (P2)
     +status: RefundRequestStatus
-    +requestedAt: DateTime
-    +decidedAt: DateTime
+    +requested_at: DateTime
+    +decided_at: Option<DateTime>
   }
+
+  class PaymentService {
+    +inquire(req: InquiryRequest): Quote
+    +pay(req: PayRequest, idem_key: String): Payment
+    +handle_biller_result(r: BillerResult)
+    +requery_due_unknowns()
+  }
+
+  interface PaymentState <<trait>> {
+    +can_move_to(next: PaymentStatus): bool
+    +is_final(): bool
+  }
+  class InitiatedState
+  class FundsHeldState
+  class SentToBillerState
+  class UnknownState
+  class FailedState
+  class FinalState
+  note bottom of FinalState : Completed / Rejected / Refunded\nUnknown can never go straight to Refunded
 }
 
-package "Biller Catalog" {
+' ============================================================
+' BILLER CATALOG
+' ============================================================
+package "biller_catalog" {
   class Biller {
-    +id: UUID
+    +id: Uuid
     +name: String
     +code: String
     +protocol: String
-    +isActive: Boolean
+    +adapter_key: String  (P2)
+    +is_active: bool
   }
 
   class BillerService {
-    +id: UUID
+    +id: Uuid
     +name: String
-    +requiredFields: Map<String, String>
-    +minAmount: Decimal
-    +maxAmount: Decimal
-    +isActive: Boolean
+    +required_fields: Json
+    +min_amount: Decimal
+    +max_amount: Decimal
+    +is_active: bool
   }
 }
 
-' ===========================
-' BOTTOM ROW: SUPPORTING MODULES
-' ===========================
-package "Audit & Reconciliation" {
-  class AuditLog {
-    +id: UUID
-    +actorId: UUID
-    +action: String
-    +entityType: String
-    +entityId: UUID
-    +reason: String
-    +timestamp: DateTime
+' ============================================================
+' BILLER INTEGRATION  —  Adapter + Factory
+' ============================================================
+package "biller_integration" {
+  interface BillerAdapter <<trait>> {
+    +inquire(fields: &Json): Result<BillQuote, BillerError>
+    +pay(p: &PaymentRequest): Result<BillerResult, BillerError>
+    +query_status(reference: &str): Result<BillerResult, BillerError>
   }
-
-  class ReconciliationReport {
-    +id: UUID
-    +settlementDate: Date
-    +totalMatched: Integer
-    +totalDiscrepancies: Integer
-    +generatedAt: DateTime
+  class ElectroCoV2Adapter {
+    -base_url: String
+    -signing_key: Secret
+    -to_piasters(amount: Decimal): i64
+    -sign(body: &[u8]): String
   }
-
-  class ReconciliationDiscrepancy {
-    +id: UUID
-    +paymentReference: String
-    +payLinkStatus: PaymentStatus
-    +billerStatus: String
-    +amountDifference: Decimal
-    +resolved: Boolean
+  class AquaCoSoapAdapter {
+    -to_xml(p: &PaymentRequest): String
+    -parse_xml(body: &str): BillerResult
+  }
+  class TopUpNetAdapter {
+    +parse_callback(body: &Json): BillerResult
+  }
+  class BillerFactory {
+    +for_biller(adapter_key: &str): Arc<dyn BillerAdapter>
+  }
+  class BillerResult {
+    +reference: String
+    +outcome: BillerOutcome
+    +response_code: Option<String>
   }
 }
 
-package "Notifications" {
+' ============================================================
+' FEES & COMMISSIONS  —  Strategy
+' ============================================================
+package "fees_commissions" {
+  interface FeeCalculator <<trait>> {
+    +calculate(amount: Decimal): Decimal
+  }
+  class FixedFee {
+    -fee: Decimal
+  }
+  class PercentageFee {
+    -rate: Decimal
+    -min_fee: Decimal
+  }
+  class TieredFee {
+    -threshold: Decimal
+    -below: Decimal
+    -above: Decimal
+  }
+  class PromotionFee {
+    +calculate(): Decimal = 0.00
+  }
+  class FeeRule {
+    +id: Uuid
+    +fee_type: FeeType
+    +fixed_amount: Option<Decimal>
+    +percentage_rate: Option<Decimal>
+    +min_fee: Option<Decimal>
+    +tier_threshold: Option<Decimal>
+    +tier_above_fee: Option<Decimal>
+    +to_calculator(): Box<dyn FeeCalculator>
+  }
+  class Promotion {
+    +id: Uuid
+    +start_date: DateTime
+    +end_date: DateTime
+    +is_active(now: DateTime): bool
+  }
+  class Commission {
+    +id: Uuid
+    +rate: Decimal = 0.40
+    +amount: Decimal
+    +credited_at: DateTime
+  }
+}
+
+' ============================================================
+' FRAUD CHECKS  —  Chain of Responsibility   (gap 3)
+' ============================================================
+package "fraud_checks" {
+  class FraudRuleConfig <<new>> {
+    +rule_type: FraudRuleType
+    +chain_order: i16
+    +is_enabled: bool
+    +min_amount / max_amount: Option<Decimal>
+    +basic_daily_limit / verified_daily_limit: Option<Decimal>
+    +max_count: Option<i16>
+    +window_seconds / block_minutes: Option<i32>
+  }
+  interface FraudRule <<trait>> {
+    +check(ctx: &FraudContext): Result<(), Rejection>
+  }
+  class FraudRuleChain {
+    -rules: Vec<Box<dyn FraudRule>>
+    +load(configs: Vec<FraudRuleConfig>): Self
+    +run(ctx: &FraudContext): Result<(), Rejection>
+  }
+  class BlockedAccountRule
+  class VelocityRule
+  class SinglePaymentLimitRule
+  class DailyLimitRule
+  class FraudContext {
+    +account: Account
+    +amount: Decimal
+    +payments_last_window: u32
+    +paid_today: Decimal
+  }
+}
+
+' ============================================================
+' NOTIFICATIONS / RECONCILIATION  —  Observer (event-driven)
+' ============================================================
+package "events (shared)" {
+  class PaymentEvent {
+    +payment_id: Uuid
+    +reference: String
+    +status: PaymentStatus
+    +occurred_at: DateTime
+  }
+  interface EventPublisher <<trait>> {
+    +publish(e: PaymentEvent)
+  }
+  interface EventSubscriber <<trait>> {
+    +on_event(e: &PaymentEvent)
+  }
+  class RabbitMqPublisher
+}
+
+package "notifications" {
   class Notification {
-    +id: UUID
+    +id: Uuid
     +channel: NotificationChannel
     +recipient: String
     +message: String
     +status: NotificationStatus
-    +retryCount: Integer
-    +sentAt: DateTime
+    +retry_count: u8
+    +next_retry_at: Option<DateTime>  (P2)
+    +sent_at: Option<DateTime>
+  }
+  class NotificationSubscriber
+}
+
+package "reconciliation" {
+  class ReconciliationReport {
+    +id: Uuid
+    +settlement_date: Date
+    +source_file: String  (P2)
+    +total_matched: i32
+    +total_discrepancies: i32
+    +generated_at: DateTime
+  }
+  class ReconciliationDiscrepancy {
+    +id: Uuid
+    +payment_reference: String
+    +paylink_status: PaymentStatus
+    +biller_status: String
+    +amount_difference: Decimal
+    +resolved: bool
+    +resolve(by: Uuid)  (P2)
+  }
+  class ReconciliationSubscriber
+}
+
+package "audit" {
+  class AuditLog {
+    +id: Uuid
+    +actor_id: Option<Uuid>  (P2)
+    +actor_type: ActorType  (P2)
+    +action: String
+    +entity_type: String
+    +entity_id: Uuid
+    +reason: String
+    +created_at: DateTime
   }
 }
 
-package "Fees & Commissions" {
-  class Commission {
-    +id: UUID
-    +rate: Decimal = 0.40
-    +amount: Decimal
-    +creditedAt: DateTime
-  }
-
-  class FeeRule {
-    +id: UUID
-    +feeType: FeeType
-    +fixedAmount: Decimal
-    +percentageRate: Decimal
-    +minFee: Decimal
-    +tierThreshold: Decimal
-    +tierAboveFee: Decimal
-    +calculateFee(amount: Decimal): Decimal
-  }
-
-  class Promotion {
-    +id: UUID
-    +startDate: DateTime
-    +endDate: DateTime
-    +isActive(now: DateTime): Boolean
-  }
-}
-
-' ===========================
-' ENUMS (COMPACT ROW)
-' ===========================
+' ============================================================
+' ENUMS
+' ============================================================
 together {
   enum AccountRole {
     CUSTOMER
@@ -178,10 +343,6 @@ together {
     BASIC
     VERIFIED
   }
-  enum TopUpMethod {
-    SIMULATED_CARD
-    AGENT_CASH
-  }
   enum PaymentStatus {
     INITIATED
     FUNDS_HELD
@@ -192,10 +353,11 @@ together {
     REJECTED
     REFUNDED
   }
-  enum RefundRequestStatus {
-    PENDING
-    APPROVED
-    REJECTED
+  enum ResolutionSource <<new>> {
+    DIRECT
+    CALLBACK
+    REQUERY
+    RECONCILIATION
   }
   enum LedgerEntryType {
     TOP_UP
@@ -205,6 +367,28 @@ together {
     REFUND
     FEE_INCOME
     COMMISSION
+  }
+  enum FraudRuleType <<new>> {
+    BLOCKED_ACCOUNT
+    VELOCITY
+    SINGLE_PAYMENT_LIMIT
+    DAILY_LIMIT
+  }
+  enum ActorType <<new>> {
+    USER
+    SYSTEM
+    BILLER
+  }
+}
+together {
+  enum TopUpMethod {
+    SIMULATED_CARD
+    AGENT_CASH
+  }
+  enum RefundRequestStatus {
+    PENDING
+    APPROVED
+    REJECTED
   }
   enum FeeType {
     FIXED
@@ -222,42 +406,37 @@ together {
     FAILED
     UNDELIVERED
   }
+  enum BillerOutcome {
+    SUCCESS
+    REFUSED
+    PENDING
+  }
 }
 
-' ===========================
-' LAYOUT ANCHORS (HIDDEN)
-' ===========================
-Account -[hidden]right- Payment
-Payment -[hidden]right- Biller
-Wallet -[hidden]right- TopUp
-Payment -[hidden]down- RefundRequest
-LedgerEntry -[hidden]down- AuditLog
-RefundRequest -[hidden]down- Notification
-BillerService -[hidden]down- FeeRule
-AuditLog -[hidden]down- AccountRole
-
-' ===========================
-' RELATIONSHIPS
-' ===========================
+' ============================================================
+' DOMAIN RELATIONSHIPS
+' ============================================================
 Account "1" -- "1" Wallet : owns
 Wallet "1" *-- "0..*" LedgerEntry : records
 Wallet "1" -- "0..*" TopUp : funded by
 Account "0..1" -- "0..*" TopUp : collects cash as agent >
 TopUp "1" -- "1" LedgerEntry : generates >
+Account ..> JwtClaims : issues on login
 
 Account "1" -- "0..*" Payment : initiates >
 Account "0..1" -- "0..*" Payment : processes as agent >
 Account "1" -- "0..*" RefundRequest : requests >
 Account "0..1" -- "0..*" RefundRequest : reviews >
-Account "1" -- "0..*" AuditLog : performs >
+Account "0..1" -- "0..*" AuditLog : performs >
 Account "1" -- "0..*" Notification : receives >
 
+Payment "1" *-- "1" PaymentTimeline : history
 Payment "1" -- "0..1" RefundRequest : subject of
+RefundRequest "0..1" -- "0..1" LedgerEntry : compensated by >
 Payment "1" -- "0..*" LedgerEntry : generates >
 Payment "0..*" -- "1" BillerService : pays for >
 Payment "1" -- "0..1" Commission : earns >
 Payment "1" -- "0..*" Notification : triggers >
-
 Commission "0..*" -- "1" Account : credited to agent >
 
 Biller "1" *-- "1..*" BillerService : offers
@@ -268,4 +447,54 @@ Biller "1" -- "0..*" ReconciliationReport : settled in >
 ReconciliationReport "1" *-- "0..*" ReconciliationDiscrepancy : flags
 ReconciliationDiscrepancy "0..*" -- "0..1" Payment : references >
 
+' ============================================================
+' PATTERN RELATIONSHIPS
+' ============================================================
+' State
+Payment ..> PaymentState : delegates transition check
+PaymentState <|.. InitiatedState
+PaymentState <|.. FundsHeldState
+PaymentState <|.. SentToBillerState
+PaymentState <|.. UnknownState
+PaymentState <|.. FailedState
+PaymentState <|.. FinalState
+
+' Adapter + Factory
+BillerAdapter <|.. ElectroCoV2Adapter
+BillerAdapter <|.. AquaCoSoapAdapter
+BillerAdapter <|.. TopUpNetAdapter
+BillerFactory ..> BillerAdapter : creates
+BillerFactory ..> Biller : reads adapter_key
+BillerAdapter ..> BillerResult : returns
+
+' Strategy
+FeeCalculator <|.. FixedFee
+FeeCalculator <|.. PercentageFee
+FeeCalculator <|.. TieredFee
+FeeCalculator <|.. PromotionFee
+FeeRule ..> FeeCalculator : builds
+
+' Chain of Responsibility
+FraudRule <|.. BlockedAccountRule
+FraudRule <|.. VelocityRule
+FraudRule <|.. SinglePaymentLimitRule
+FraudRule <|.. DailyLimitRule
+FraudRuleChain o-- "1..*" FraudRule : ordered by chain_order
+FraudRuleChain ..> FraudRuleConfig : built from
+FraudRule ..> FraudContext : inspects
+
+' Observer
+EventPublisher <|.. RabbitMqPublisher
+EventSubscriber <|.. NotificationSubscriber
+EventSubscriber <|.. ReconciliationSubscriber
+EventPublisher ..> PaymentEvent : publishes
+NotificationSubscriber ..> Notification : creates
+ReconciliationSubscriber ..> ReconciliationReport : updates
+
+' Orchestrator wiring
+PaymentService --> FraudRuleChain
+PaymentService --> FeeRule
+PaymentService --> BillerFactory
+PaymentService --> EventPublisher
+PaymentService ..> Payment : manages
 @enduml
