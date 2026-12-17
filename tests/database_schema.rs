@@ -1,11 +1,9 @@
 //! Step 0: the schema itself enforces these rules, whatever the Rust code does.
 //! Each `#[sqlx::test]` gets a fresh database with every migration applied.
 
+use paylink::accounts_wallet::{SYSTEM_ACCOUNT_ID, SYSTEM_WALLET_ID};
 use sqlx::PgPool;
 use uuid::Uuid;
-
-const SYSTEM_ACCOUNT_ID: &str = "00000000-0000-0000-0000-000000000001";
-const SYSTEM_WALLET_ID: &str = "00000000-0000-0000-0000-000000000002";
 
 async fn insert_account(pool: &PgPool, phone: &str, email: &str) -> Result<Uuid, sqlx::Error> {
     sqlx::query_scalar(
@@ -177,22 +175,22 @@ async fn audit_logs_are_append_only(pool: PgPool) {
         .execute(&pool)
         .await;
     assert!(delete.is_err(), "DELETE on audit_logs must fail");
+
+    let truncate = sqlx::query("TRUNCATE audit_logs").execute(&pool).await;
+    assert!(truncate.is_err(), "TRUNCATE on audit_logs must fail");
 }
 
 #[sqlx::test]
 async fn system_account_and_revenue_wallet_are_seeded(pool: PgPool) {
-    let account_id = Uuid::parse_str(SYSTEM_ACCOUNT_ID).unwrap();
-    let wallet_id = Uuid::parse_str(SYSTEM_WALLET_ID).unwrap();
-
     let wallet_owner: Uuid = sqlx::query_scalar("SELECT account_id FROM wallets WHERE id = $1")
-        .bind(wallet_id)
+        .bind(SYSTEM_WALLET_ID)
         .fetch_one(&pool)
         .await
         .expect("PayLink revenue wallet must exist");
-    assert_eq!(wallet_owner, account_id);
+    assert_eq!(wallet_owner, SYSTEM_ACCOUNT_ID);
 
     let role: String = sqlx::query_scalar("SELECT role FROM accounts WHERE id = $1")
-        .bind(account_id)
+        .bind(SYSTEM_ACCOUNT_ID)
         .fetch_one(&pool)
         .await
         .expect("SYSTEM account must exist");
@@ -204,7 +202,7 @@ async fn insert_ledger_entry(pool: &PgPool, amount: &str) -> Result<Uuid, sqlx::
         "INSERT INTO ledger_entries (wallet_id, type, amount, reference)
          VALUES ($1, 'TOP_UP', $2::numeric, 'schema-test') RETURNING id",
     )
-    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(SYSTEM_WALLET_ID)
     .bind(amount)
     .fetch_one(pool)
     .await
@@ -215,7 +213,7 @@ async fn insert_top_up(pool: &PgPool, amount: &str) -> Result<Uuid, sqlx::Error>
         "INSERT INTO top_ups (wallet_id, amount, method, reference)
          VALUES ($1, $2::numeric, 'SIMULATED_CARD', $3) RETURNING id",
     )
-    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(SYSTEM_WALLET_ID)
     .bind(amount)
     .bind(Uuid::new_v4().to_string())
     .fetch_one(pool)
@@ -287,7 +285,7 @@ async fn payment_amounts_cannot_be_negative(pool: PgPool) {
         .await
         .expect("zero fee is allowed");
     for (bill, fee, total) in [
-        ("-1.00", "0.00", "0.00"),
+        ("-1.00", "2.00", "1.00"),
         ("100.00", "-1.00", "99.00"),
         ("100.00", "0.00", "-1.00"),
     ] {
@@ -378,7 +376,7 @@ async fn insert_payment_ledger_entry(
         "INSERT INTO ledger_entries (wallet_id, payment_id, type, amount, reference)
          VALUES ($1, $2, $3, 102.50, 'schema-test') RETURNING id",
     )
-    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(SYSTEM_WALLET_ID)
     .bind(payment)
     .bind(entry_type)
     .fetch_one(pool)
@@ -390,7 +388,7 @@ async fn insert_top_up_ledger_entry(pool: &PgPool, top_up: Uuid) -> Result<Uuid,
         "INSERT INTO ledger_entries (wallet_id, top_up_id, type, amount, reference)
          VALUES ($1, $2, 'TOP_UP', 10.00, 'schema-test') RETURNING id",
     )
-    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(SYSTEM_WALLET_ID)
     .bind(top_up)
     .fetch_one(pool)
     .await
