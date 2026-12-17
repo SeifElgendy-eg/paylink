@@ -8,10 +8,12 @@ CREATE TABLE audit_logs (
     entity_type      VARCHAR(50)  NOT NULL,
     entity_id        UUID         NOT NULL,
     reason           TEXT         NOT NULL,
-    created_at       TIMESTAMPTZ  NOT NULL DEFAULT now()
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CHECK (actor_type <> 'USER' OR actor_account_id IS NOT NULL)
 );
 
 CREATE INDEX audit_logs_actor_account_id_idx ON audit_logs (actor_account_id);
+CREATE INDEX audit_logs_entity_idx ON audit_logs (entity_type, entity_id);
 
 CREATE FUNCTION audit_logs_block_changes() RETURNS trigger AS $$
 BEGIN

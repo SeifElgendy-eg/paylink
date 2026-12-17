@@ -14,3 +14,4 @@ CREATE TABLE notifications (
 
 CREATE INDEX notifications_payment_id_idx ON notifications (payment_id);
 CREATE INDEX notifications_account_id_idx ON notifications (account_id);
+CREATE INDEX notifications_status_next_retry_idx ON notifications (status, next_retry_at);

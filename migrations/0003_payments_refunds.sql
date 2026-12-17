@@ -33,7 +33,8 @@ CREATE TABLE payments (
     rejected_at          TIMESTAMPTZ,
     refunded_at          TIMESTAMPTZ,
     updated_at           TIMESTAMPTZ   NOT NULL DEFAULT now(),
-    UNIQUE (customer_account_id, idempotency_key)
+    UNIQUE (customer_account_id, idempotency_key),
+    CHECK (total_amount = bill_amount + service_fee)
 );
 
 -- customer_account_id is covered by the leading column of the two indexes below.
@@ -93,3 +94,7 @@ CREATE INDEX ledger_entries_wallet_id_idx ON ledger_entries (wallet_id);
 CREATE INDEX ledger_entries_payment_id_idx ON ledger_entries (payment_id);
 CREATE INDEX ledger_entries_top_up_id_idx ON ledger_entries (top_up_id);
 CREATE INDEX ledger_entries_refund_request_id_idx ON ledger_entries (refund_request_id);
+
+-- No double charges: each entry type at most once per payment, one ledger row per top-up.
+CREATE UNIQUE INDEX ledger_entries_payment_type_uq ON ledger_entries (payment_id, type) WHERE payment_id IS NOT NULL;
+CREATE UNIQUE INDEX ledger_entries_top_up_uq ON ledger_entries (top_up_id) WHERE top_up_id IS NOT NULL;
