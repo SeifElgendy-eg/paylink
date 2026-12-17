@@ -100,7 +100,18 @@ pub trait WalletService: Send + Sync {
         payment_id: Uuid,
     ) -> AppResult<()>;
 
-    /// Add money: TOP_UP, REFUND (post-completion), COMMISSION, FEE_INCOME.
+    /// Add money: TOP_UP, REFUND, COMMISSION, FEE_INCOME.
+    ///
+    /// Always pass the `payment_id` the money belongs to (FEE_INCOME,
+    /// COMMISSION, REFUND) and the `refund_request_id` for a REFUND. The
+    /// database allows one ledger entry per (payment, type), so a retried
+    /// commission or fee can't be paid twice — but only if `payment_id` is set.
+    /// TOP_UP passes `None` for both (it's linked through `top_ups`).
+    ///
+    /// A failed payment (Failed -> Refunded) gets its money back with
+    /// `release_hold` ONLY. `REFUND` is only for an approved refund request on
+    /// a Completed payment (FR-27). Never do both for one payment.
+    #[allow(clippy::too_many_arguments)]
     async fn credit(
         &self,
         conn: &mut PgConnection,
@@ -108,5 +119,7 @@ pub trait WalletService: Send + Sync {
         amount: Money,
         entry_type: LedgerEntryType,
         reference: &str,
+        payment_id: Option<Uuid>,
+        refund_request_id: Option<Uuid>,
     ) -> AppResult<()>;
 }

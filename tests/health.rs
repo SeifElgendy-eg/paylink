@@ -10,7 +10,14 @@ use paylink::shared::config::Config;
 use tower::ServiceExt;
 
 fn test_app() -> axum::Router {
-    let state = AppState::new(&Config::from_env()).expect("lazy pool");
+    // /health never touches the database, so a placeholder URL is enough
+    // (the pool connects lazily) and the test runs without DATABASE_URL.
+    let config = Config {
+        port: 0,
+        database_url: "postgres://unused@localhost/unused".into(),
+        db_max_connections: 1,
+    };
+    let state = AppState::new(&config).expect("lazy pool");
     build_router(state)
 }
 

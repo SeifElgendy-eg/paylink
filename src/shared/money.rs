@@ -6,7 +6,7 @@ pub use rust_decimal_macros::dec;
 /// An amount in EGP, rounded to 2 decimal places.
 pub type Money = Decimal;
 
-/// Round to piasters (2 dp) using banker's-safe "half away from zero".
+/// Round to piasters (2 dp), half away from zero: 1.005 -> 1.01, 2.345 -> 2.35.
 pub fn round_egp(amount: Money) -> Money {
     amount.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
 }

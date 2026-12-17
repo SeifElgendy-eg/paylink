@@ -30,6 +30,9 @@ pub struct FeeQuote {
 
 /// What Payment Processing calls. Reads current rules from the DB on every
 /// call (or a very short cache) so admin edits apply without restart (FR-24).
+/// Every amount returned is already rounded to piasters with
+/// `shared::money::round_egp` — the database keeps 2 decimals and would round
+/// silently, making the receipt, the SMS and the ledger disagree.
 #[async_trait]
 pub trait FeeService: Send + Sync {
     async fn quote(&self, db: &PgPool, service_id: Uuid, bill_amount: Money)
