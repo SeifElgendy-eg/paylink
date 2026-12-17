@@ -17,7 +17,8 @@ Only Person 4 edits this file.
 - [ ] ElectroCo mock (REST/JSON) with `?delay_ms=` and `?force_fail=true`
 - [ ] AquaCo mock (SOAP/XML) with fault switches
 - [ ] TopUpNet mock — accepts, then POSTs callback to `/callbacks/topupnet` (can send it twice)
-- [ ] docker-compose: app + Postgres 17 + RabbitMQ + 3 mocks (one Dockerfile per runnable component)
+- [ ] Fake SMS/push provider with a `?down=true` (or env) switch — needed for hard case #5
+- [ ] docker-compose: app + Postgres 17 + RabbitMQ + 3 mock billers + SMS mock (one Dockerfile per runnable component)
 
 ### CI early
 - [ ] Postgres service in GitHub Actions, migrations run, `DATABASE_URL` set → DB tests run on every PR
@@ -51,10 +52,10 @@ Only Person 4 edits this file.
 
 ### Docs
 - [ ] Pattern notes: Observer
-- [ ] ADR-2: communication style (event-driven) — `docs/adr/0002-communication.md`
+- [ ] ADR-2: communication style (event-driven) — copy `docs/adr/0000-template.md` → `0002-communication.md`
 - [ ] 1-page deployment comparison (local vs. 2 cloud options: cost, scaling, risk)
 - [ ] 2-command `README.md`
-- [ ] 8-minute demo video (lead), final `final` tag
+- [ ] 8-minute demo video (lead) — follow `docs/report/demo-video-script.md`; final `final` tag
 
 ---
 

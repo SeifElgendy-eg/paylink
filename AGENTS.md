@@ -89,6 +89,16 @@ Add a crate only if the task needs it, and say so in the PR description.
 10. **Limits and fees are read at runtime** from `fraud_rules` / `fee_rules` /
     `promotions` (FR-24) — never hard-coded.
 11. **No time-dependent test may sleep.** Use `shared::clock::FixedClock`.
+12. **Store times in UTC, but "today" means the Cairo day.** Daily limits and
+    daily totals use `shared::clock::cairo_day_bounds(now)`.
+13. **Don't wait for other tracks — use the fakes** in `src/testing/`
+    (`FakeWallet`, `FakeFees`, `AllowAllFraud`/`RejectAllFraud`, `FakeBiller`)
+    plus `InMemoryPublisher` and `FixedClock`. Code depends on the traits
+    (`WalletService`, `FeeService`, `FraudChecker`, `BillerAdapter`,
+    `EventPublisher`), never on another track's concrete struct.
+14. **Shared test data** (billers, services, fee rules, fraud limits) comes
+    from the seed migration owned by Track 2. Don't invent your own billers in
+    tests — use the seeded ones.
 
 ---
 

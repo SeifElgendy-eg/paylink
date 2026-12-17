@@ -9,6 +9,8 @@
 
 pub mod app;
 pub mod shared;
+/// In-memory fakes for tests (so no track waits on another).
+pub mod testing;
 
 // ---- Track 1 (Person 1)
 pub mod accounts_wallet;

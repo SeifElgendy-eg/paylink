@@ -12,6 +12,9 @@ Only Person 2 edits this file.
 
 ## TODO
 
+### First — shared test data everyone's tests use
+- [ ] Seed migration: ElectroCo (electricity, `electroco_v1`), AquaCo (water, `aquaco`), TopUpNet (mobile, `topupnet`), NetCo (internet, `netco`) + their services and required fields, fee rules (section 5), the 4 fraud rules with default limits. Push early — Tracks 1, 3, 4 depend on it.
+
 ### Start now — pure unit tests, no DB needed
 - [ ] Fixed fee 2.50 (electricity, water)
 - [ ] Percentage 1.5%, min 1.00 (mobile top-up) — test 50 EGP → 1.00, 1,000 EGP → 15.00
@@ -21,7 +24,7 @@ Only Person 2 edits this file.
 - [ ] Rule: velocity >5 in 60 s → reject + block 10 min
 - [ ] Rule: single payment 5.00 .. 10,000.00 — test 4.99, 5.00, 10,000.00, 10,000.01
 - [ ] Rule: daily 5,000 basic / 30,000 verified — test exactly at the limit
-- [ ] `FraudRuleChain::run` stops at first rejection, runs in `chain_order`
+- [ ] `FraudRuleChain::run` stops at first rejection, runs in `chain_order` (it already implements `FraudChecker`)
 - [ ] Agent commission = 40% of fee (FR-17)
 
 ### Database + endpoints (tests first)
@@ -41,14 +44,14 @@ Only Person 2 edits this file.
 - [ ] Reject → no ledger entry, audit + notification with reason
 
 ### Docs
-- [ ] Pattern notes: Strategy (problem, before-code, AI prompt, critique, final code, folder table)
+- [ ] Pattern notes: Strategy — use `docs/report/pattern-note-template.md`
 - [ ] Pattern notes: Chain of Responsibility
 
 ---
 
 ## Blocked by / needs from others
 - Endpoints need Track 1's JWT middleware + test helpers (pure-logic tests don't).
-- Refund approval needs `WalletService::credit` (Track 1) and `EventPublisher` (Track 4) — code against the stubs.
+- Refund approval needs `WalletService::credit` (Track 1) and `EventPublisher` (Track 4) — test with `FakeWallet` + `InMemoryPublisher` until they merge.
 
 ## Update log (newest first)
 - _(add a line after every task)_

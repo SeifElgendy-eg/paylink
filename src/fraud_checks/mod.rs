@@ -58,3 +58,16 @@ impl FraudRuleChain {
         todo!("Track 2: TDD this")
     }
 }
+
+/// What Payment Processing depends on. The real `FraudRuleChain` implements
+/// it; tests use `testing::AllowAllFraud` / `testing::RejectAllFraud` so
+/// Track 3 never waits for Track 2.
+pub trait FraudChecker: Send + Sync {
+    fn check(&self, ctx: &FraudContext) -> Result<(), Rejection>;
+}
+
+impl FraudChecker for FraudRuleChain {
+    fn check(&self, ctx: &FraudContext) -> Result<(), Rejection> {
+        self.run(ctx)
+    }
+}

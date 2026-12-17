@@ -16,6 +16,7 @@ Only Person 1 edits this file.
 - [x] Axum app skeleton + `/health` (`src/app.rs`, `src/main.rs`)
 - [x] Shared kernel: `Money`, `AppError`, config, `Clock`/`FixedClock`, events stubs
 - [x] Module folders + contract stubs (`WalletService`, `FeeService`, `FraudRuleChain`, `BillerAdapter`, `BillerResult`, `PaymentEvent`)
+- [x] Test fakes in `src/testing/` (`FakeWallet`, `FakeFees`, `AllowAllFraud`, `FakeBiller`) + `cairo_day_bounds`
 - [ ] Database migrations pushed to `migrations/` (from whoever built the DB) + Postgres in docker-compose
 - [ ] Gap migration if the DB is missing new-ER columns (see `migrations/README.md`)
 - [ ] JWT + role middleware (extractor that gives handlers `account_id` + `role`)
@@ -48,9 +49,9 @@ Only Person 1 edits this file.
 - [ ] Help Track 3 with hard case tests #1 and #4
 
 ### Docs
-- [ ] ADR-1: architecture style (modular monolith) — `docs/adr/0001-architecture-style.md`
+- [ ] ADR-1: architecture style (modular monolith) — copy `docs/adr/0000-template.md` → `0001-architecture-style.md`
 - [ ] 1-page quality analysis
-- [ ] Assemble final report (≤ 15 pages)
+- [ ] Assemble final report (≤ 15 pages) — follow `docs/report/final-report-outline.md`
 
 ---
 
@@ -58,6 +59,7 @@ Only Person 1 edits this file.
 - _(none yet)_
 
 ## Update log (newest first)
+- 2026-12-17 — Added test fakes, Cairo-day helper, ADR/pattern/report/demo templates. · next: migrations + JWT middleware
 - 2026-12-17 — Repo prepared: skeleton, shared kernel, module stubs, master prompt (`AGENTS.md`). · next: migrations + JWT middleware
 
 ## Prompt log (reviewer copies these into `docs/prompt-log.md` on merge)

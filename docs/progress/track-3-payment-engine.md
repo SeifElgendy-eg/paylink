@@ -41,13 +41,13 @@ Only Person 3 edits this file.
 ### Docs
 - [ ] Pattern notes: State
 - [ ] Pattern notes: Adapter + Factory
-- [ ] ADR-3: data ownership — `docs/adr/0003-data-ownership.md`
+- [ ] ADR-3: data ownership — copy `docs/adr/0000-template.md` → `0003-data-ownership.md`
 
 ---
 
 ## Blocked by / needs from others
 - Mock billers + `docs/contracts/mock-billers.md` from Track 4 (agree the contract in the first hour).
-- `WalletService` impl (Track 1), `FeeService` + `FraudRuleChain` (Track 2) — code against the stubs / fakes until merged.
+- Nothing blocks you: depend on the traits (`WalletService`, `FeeService`, `FraudChecker`, `BillerAdapter`, `EventPublisher`) and test with `FakeWallet`, `FakeFees`, `AllowAllFraud`/`RejectAllFraud`, `FakeBiller`, `InMemoryPublisher`, `FixedClock`.
 
 ## Update log (newest first)
 - _(add a line after every task)_

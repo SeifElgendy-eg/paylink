@@ -20,7 +20,9 @@ live progress.
 ## Step 0 — before feature work
 - [x] Design diagrams updated for gaps 2–4 (`docs/design/`)
 - [x] Repo skeleton, module contracts, master prompt
+- [x] Test fakes (`src/testing/`) + Cairo-day helper + report/ADR/demo templates
 - [ ] DB migrations pushed to `migrations/` + Postgres in compose
+- [ ] Seed data migration: billers, services, fee + fraud rules (Track 2)
 - [ ] Mock biller contracts agreed (`docs/contracts/mock-billers.md`)
 - [ ] CI runs DB tests
 
