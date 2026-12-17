@@ -21,7 +21,6 @@
 
 ---
 ## Reviewer (Shade)
-- [ ] Commit order shows TDD (red → green → refactor)
+- [ ] 🤖 Automatic PR checks comment: no ❌, every ⚠️ explained
 - [ ] CI green
-- [ ] Copied prompt-log rows into `docs/prompt-log.md`
-- [ ] Updated `TODO.md` dashboard
+- [ ] Logic makes sense and matches the user story

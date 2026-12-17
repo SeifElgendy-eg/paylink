@@ -2,9 +2,9 @@
 
 **Deadline:** Friday 18 December 2026 · **Reviewer:** Shade · **Rules for AI + humans:** [`AGENTS.md`](AGENTS.md)
 
-Only the reviewer edits this file (on merge). Each person keeps their own
-detailed TODO + update log in their track file — that's where to look for
-live progress.
+**Live progress is automatic:** GitHub → Actions → **Progress** (rebuilt from
+the 4 track files on every merge), or run `python3 scripts/progress_report.py`.
+This file is the overview of what's needed; nobody has to keep it in sync.
 
 | Track | Owner | Detailed TODO + updates | Status |
 |---|---|---|---|

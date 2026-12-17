@@ -154,8 +154,13 @@ edits it, so there are no merge conflicts):
    of `docs/prompt-log.md`. Draft the row for them; they confirm it.
 4. If blocked on another track, add it under **"Blocked by / needs from others"**.
 
-Do **not** edit `TODO.md` (the team dashboard) or `docs/prompt-log.md` —
-the reviewer updates those when merging.
+Do **not** edit `TODO.md` or `docs/prompt-log.md`. Both are automatic:
+- **Team progress** is rebuilt from the 4 track files on every merge to
+  `main` (GitHub → Actions → Progress, or `python3 scripts/progress_report.py`).
+  Hard cases count as done when their `**#n**` line is ticked in a track file.
+- **Prompt log:** the reviewer runs `python3 scripts/collect_prompt_log.py`
+  once before the final report; it copies every track's rows into
+  `docs/prompt-log.md`.
 
 ---
 
@@ -164,8 +169,11 @@ the reviewer updates those when merging.
 - Branch name: `track-<N>/<short-feature>` (e.g. `track-2/fee-strategies`).
 - Small PRs (one feature or one hard case). Merge roughly every 2 hours.
 - Use the PR template (it appears automatically on GitHub).
-- Reviewer: **Shade**. He checks the RED commit comes before GREEN, CI is green,
-  the progress file is updated, and nothing outside the track's folders changed.
+- Reviewer: **Shade**. A bot comment ("🤖 Automatic PR checks") already checks
+  TDD commit order, tests included, track ownership, edited migrations, floats
+  for money and the progress file. Fix every ❌ before asking for review;
+  explain any ⚠️ in the PR description. Shade then only reviews the logic.
+- PRs that only change docs (progress file, ADRs, report) skip the Rust build.
 - Rebase on `main` before opening the PR if others merged contract changes.
 
 ---

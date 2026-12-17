@@ -21,9 +21,10 @@ Only Person 4 edits this file.
 - [ ] docker-compose: app + Postgres 17 + RabbitMQ + 3 mock billers + SMS mock (one Dockerfile per runnable component)
 
 ### CI early
-- [ ] Postgres service in GitHub Actions, migrations run, `DATABASE_URL` set → DB tests run on every PR
-- [ ] `cargo-llvm-cov` with ≥70% domain coverage, fails the build below that
-- [ ] Fix double CI runs on PRs + cargo cache (from Phase 1 backlog)
+- [x] Postgres service in GitHub Actions, migrations run, `DATABASE_URL` set → DB tests run on every PR
+- [x] `cargo-llvm-cov` domain coverage in CI: below 70% is flagged now
+- [ ] Switch `ENFORCE_COVERAGE` to "true" in `ci.yml` once features land (before tagging `final`) so below 70% fails
+- [x] Fix double CI runs on PRs + cargo cache (from Phase 1 backlog)
 
 ### Events — Observer (tests first)
 - [ ] `RabbitMqPublisher` (lapin) implementing `EventPublisher`; publish failure is logged, never returned
@@ -47,7 +48,9 @@ Only Person 4 edits this file.
 - [ ] PR diff proving zero edits outside `biller_integration` + config
 
 ### Deploy & performance
-- [ ] Build images in CI, local deploy on `main` with health check + rollback
+- [x] Build images in CI, local deploy on `main` with health check + rollback (`cd.yml`; mock images auto-built from `mock_billers/*/Dockerfile`)
+- [ ] Add each mock + RabbitMQ to `docker-compose.yml` as they're built (CI/CD pick them up)
+- [ ] Record the rollback for the demo: Actions → CD → Run workflow → tick "simulate bad release"
 - [ ] Load test: 100 payments/sec for 60 s against the mocks (NFR-2), check balances after
 
 ### Docs
@@ -60,12 +63,13 @@ Only Person 4 edits this file.
 ---
 
 ## Blocked by / needs from others
-- Migrations from whoever built the DB (Step 0) for the CI Postgres job.
+- _(none — DB is in CI now)_
 
 ## Update log (newest first)
-- _(add a line after every task)_
+- 2026-12-17 22:20 — CI/CD done by Shade + Claude (branch `track-4/ci-cd`): single CI runs + cache, coverage report vs 70%, image build + compose smoke test, CD with health check + automatic rollback, app runs migrations on startup. · next: mock billers
 
 ## Prompt log (reviewer copies these into `docs/prompt-log.md` on merge)
 
 | Date | Author | Stage | Tool and model | Prompt | Summary of answer | Verdict (accepted, fixed, rejected) and why |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-17 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** Course needs a GitHub Actions pipeline that builds, lints, tests, reports coverage, builds images and deploys locally with health check + rollback.<br>**Task:** Set up CI/CD for the Rust/Axum app. | Single-run CI with cache, cargo-llvm-cov coverage (flag below 70%, switch to enforce later), image build + compose smoke test; CD on main pushes to GHCR, deploys, checks /health, promotes to :stable or rolls back; app runs migrations at startup. | **Fixed:** First design ran migrations normally, which would make a rollback fail (old release refuses a DB migrated by a newer one). Added `set_ignore_missing(true)` so the rolled-back version still starts. |
