@@ -66,10 +66,15 @@ package "Domain modules" <<layer>> {
 ' LAYER 3 — SHARED KERNEL + INFRASTRUCTURE
 ' ============================================================
 package "shared  (kernel)" <<shared>> as shared {
-  package "Money (rust_decimal)\nIds, AppError" as sh_types
+  package "Money (rust_decimal, round_egp)\nAppError (409 / 400 / 500)" as sh_types
   package "events\nPaymentEvent + EventPublisher" as sh_events
-  package "db\nPgPool, SQLx migrations" as sh_db
-  package "config\n.env, runtime settings" as sh_cfg
+  package "db\nPgPool; migrations run at startup" as sh_db
+  package "config\n.env (DATABASE_URL required)" as sh_cfg
+  package "clock\nClock, FixedClock, cairo_day_bounds" as sh_clock
+}
+
+package "testing  (test-only fakes)" <<shared>> as testing {
+  package "FakeWallet, FakeFees,\nAllowAll/RejectAllFraud, FakeBiller" as fakes
 }
 
 ' ============================================================
@@ -84,6 +89,7 @@ package "mock_billers  (separate binaries)" <<external>> as mocks {
   package "electroco_mock\n?delay_ms / ?force_fail" as m_e
   package "aquaco_mock (SOAP)" as m_a
   package "topupnet_mock\n(async callback)" as m_t
+  package "sms_mock\n?down=true" as m_s
 }
 
 ' ============================================================
@@ -136,6 +142,14 @@ sh_db ..> pg : SQL
 sh_events ..> mq : AMQP (lapin)
 bi_impls ..> mocks : HTTP / SOAP
 m_t ..> r_cb : POST /callbacks/topupnet
+notif ..> m_s : HTTP (retry 3x)
+
+' Fakes implement the module contracts, so each track tests
+' without waiting for the others (only used by tests).
+fakes ..> wallet : WalletService
+fakes ..> fees : FeeService
+fakes ..> fraud : FraudChecker
+fakes ..> integration : BillerAdapter
 
 note bottom of shared
   Every module depends on shared (types, db, config, events).

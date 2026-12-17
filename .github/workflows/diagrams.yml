@@ -1,0 +1,43 @@
+name: Diagrams
+
+# Renders every PlantUML diagram in docs/design/ and fails on any syntax error.
+# Download the images (for the report) from the run's "diagrams" artifact.
+on:
+  pull_request:
+    paths: ["docs/design/**"]
+  push:
+    branches: [main]
+    paths: ["docs/design/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Render diagrams (SVG + PNG)
+        run: |
+          mkdir -p rendered
+          files=$(find docs/design -name '*.puml' | sort)
+          echo "$files"
+          for fmt in svg png; do
+            docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/data" -w /data \
+              plantuml/plantuml:1.2025.4 -t"$fmt" -failfast2 -o "$PWD/rendered" $files \
+              || { echo "::error::A diagram failed to render — see the log above"; exit 1; }
+          done
+          ls -la rendered
+          {
+            echo "## Rendered diagrams"
+            for f in rendered/*.png; do echo "- $(basename "$f")"; done
+            echo
+            echo "Download them from the **diagrams** artifact below."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diagrams
+          path: rendered/

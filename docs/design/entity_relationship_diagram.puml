@@ -45,7 +45,7 @@ entity "top_ups" as top_ups {
   --
   *wallet_id : UUID <<FK>>
   agent_account_id : UUID <<FK>>
-  *amount : DECIMAL(12,2)
+  *amount : DECIMAL(12,2)  (> 0)
   *method : VARCHAR(30)
   *reference : VARCHAR(100) <<UK>>
   *created_at : TIMESTAMPTZ
@@ -55,11 +55,11 @@ entity "ledger_entries" as ledger_entries {
   *id : UUID <<PK>>
   --
   *wallet_id : UUID <<FK>>
-  payment_id : UUID <<FK>>
-  top_up_id : UUID <<FK>>
+  payment_id : UUID <<FK>>  (UK with type)
+  top_up_id : UUID <<FK, UK>>
   refund_request_id : UUID <<FK>>  (P2)
   *type : VARCHAR(30)
-  *amount : DECIMAL(12,2)
+  *amount : DECIMAL(12,2)  (> 0, type gives direction)
   *reference : VARCHAR(100)
   *created_at : TIMESTAMPTZ
 }
@@ -79,7 +79,7 @@ entity "payments" as payments {
   *biller_input_data : JSONB
   *bill_amount : DECIMAL(12,2)
   *service_fee : DECIMAL(12,2)
-  *total_amount : DECIMAL(12,2)
+  *total_amount : DECIMAL(12,2)  (= bill_amount + service_fee)
   *status : VARCHAR(20)
   failure_reason : TEXT
   .. biller result (P2, gap 4 — small fields, no raw payload) ..
@@ -213,7 +213,7 @@ entity "audit_logs" as audit_logs {
   *id : UUID <<PK>>
   --
   actor_account_id : UUID <<FK>>  (P2: nullable for system actions)
-  *actor_type : VARCHAR(20)  (P2: USER / SYSTEM / BILLER)
+  *actor_type : VARCHAR(20)  (P2: USER / SYSTEM / BILLER; USER needs actor_account_id)
   *action : VARCHAR(100)
   *entity_type : VARCHAR(50)
   *entity_id : UUID
@@ -308,8 +308,18 @@ note bottom of fraud_rules
 end note
 
 note bottom of ledger_entries
-  Fee income and commissions need a wallet too:
-  seed one SYSTEM account + "PayLink revenue" wallet
-  in the first migration so wallet_id stays NOT NULL.
+  Sign rule: amount is always > 0; the type decides the direction.
+    TOP_UP, REFUND, COMMISSION, FEE_INCOME -> add to available
+    HOLD -> available to held; RELEASE_HOLD -> held to available
+    FINAL_CHARGE -> removes from held
+  UNIQUE (payment_id, type): a payment can't be charged, credited
+  or released twice (hard case #6). UNIQUE (top_up_id).
+  Fee income goes to the seeded SYSTEM account's
+  "PayLink revenue" wallet (SYSTEM_ACCOUNT_ID / SYSTEM_WALLET_ID).
+end note
+
+note bottom of audit_logs
+  Append-only: a trigger blocks UPDATE, DELETE and TRUNCATE.
+  Indexed by (entity_type, entity_id) for the support view.
 end note
 @enduml
