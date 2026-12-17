@@ -89,7 +89,7 @@ def main():
     # --- Ownership
     if track:
         allowed = TRACK_PATHS[track] + COMMON
-        shared = sorted(f for f in files if matches(f, SHARED))
+        shared = sorted(f for f in files if matches(f, SHARED) and not matches(f, allowed))
         outside = sorted(f for f in files
                          if not matches(f, allowed) and not matches(f, SHARED)
                          and not f.startswith("migrations/"))
@@ -120,7 +120,8 @@ def main():
 
     # --- Money as floats
     float_lines = [l[1:].strip() for l in git("diff", "-U0", f"{base}...{head}", "--", "src").splitlines()
-                   if l.startswith("+") and not l.startswith("+++") and FLOAT.search(l)]
+                   if l.startswith("+") and not l.startswith("+++") and FLOAT.search(l)
+                   and not l[1:].lstrip().startswith("//")]
     if float_lines:
         add(FAIL, "Money types", "f32/f64 added in src/ — money must be `Decimal`: `" + float_lines[0][:80] + "`")
     else:

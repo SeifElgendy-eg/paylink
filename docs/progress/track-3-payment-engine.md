@@ -47,7 +47,7 @@ Only Person 3 edits this file.
 
 ## Blocked by / needs from others
 - Mock billers + `docs/contracts/mock-billers.md` from Track 4 (agree the contract in the first hour).
-- _Nothing else blocks you: depend on the traits (`WalletService`, `FeeService`, `FraudChecker`, `BillerAdapter`, `EventPublisher`) and test with `FakeWallet`, `FakeFees`, `AllowAllFraud`/`RejectAllFraud`, `FakeBiller`, `InMemoryPublisher`, `FixedClock`._
+- Nothing blocks you: depend on the traits (`WalletService`, `FeeService`, `FraudChecker`, `BillerAdapter`, `EventPublisher`) and test with `FakeWallet`, `FakeFees`, `AllowAllFraud`/`RejectAllFraud`, `FakeBiller`, `InMemoryPublisher`, `FixedClock`.
 
 ## Update log (newest first)
 - _(add a line after every task)_

@@ -32,7 +32,11 @@ jobs:
   deploy:
     name: Deploy with health check + rollback
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # Only main is ever deployed / promoted to :stable (a manual run from a
+    # feature branch is skipped).
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     env:
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
@@ -69,8 +73,14 @@ jobs:
           set -a; source .env; set +a
           if docker pull "$IMAGE:stable"; then
             PAYLINK_IMAGE="$IMAGE:stable" docker compose up -d --no-build app
-            scripts/wait-for-health.sh
-            echo "exists=true" >> "$GITHUB_OUTPUT"
+            # A broken :stable must not block every future deploy: carry on and
+            # try the new release, but don't treat :stable as a rollback target.
+            if scripts/wait-for-health.sh; then
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning:::stable is unhealthy — deploying the new release without a rollback target"
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "No :stable image yet (first deploy) — nothing to roll back to."
             echo "exists=false" >> "$GITHUB_OUTPUT"

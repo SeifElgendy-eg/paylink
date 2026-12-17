@@ -47,7 +47,7 @@ def main():
 
     total = sum(1 for l in open(TARGET, encoding="utf-8") if l.startswith("|")) - 2  # header + separator
     fixed = sum(1 for l in open(TARGET, encoding="utf-8")
-                if l.startswith("|") and re.search(r"\*\*(Fixed|Rejected)", l))
+                if l.startswith("|") and re.search(r"\b(Fixed|Rejected)\b", l))
     print(f"Added {len(new_rows)} row(s). prompt-log now has {total} entries, {fixed} fixed/rejected (need 5+).")
 
 

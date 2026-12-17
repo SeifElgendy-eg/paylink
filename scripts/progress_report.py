@@ -51,7 +51,7 @@ def main():
                 hard_cases[int(m.group(2))] = (m.group(1) == "x", short(m.group(3)), name.split(" — ")[0])
 
         for line in section(text, "Blocked by").splitlines():
-            if line.startswith("- ") and not line.startswith("- _"):
+            if line.startswith("- ") and not line.startswith("- _") and "nothing blocks" not in line.lower():
                 blockers.append(f"- **{name.split(' — ')[0]}:** {line[2:]}")
 
     print("## 📊 PayLink team progress")
