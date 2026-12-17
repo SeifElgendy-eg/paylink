@@ -1,0 +1,48 @@
+name: PR checks
+
+# Automatic first-pass review: posts (and keeps updating) one comment on the PR
+# with the mechanical reviewer checks. Fast — no Rust build.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Run checks
+        id: checks
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.head_ref }}
+        run: python3 scripts/pr_checks.py "$BASE" "$HEAD" "$BRANCH" > report.md
+
+      - name: Post comment
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR" --edit-last --body-file report.md 2>/dev/null \
+            || gh pr comment "$PR" --body-file report.md
+
+      - name: Fail on hard errors
+        if: steps.checks.outcome == 'failure'
+        run: |
+          echo "::error::PR checks found a must-fix problem (edited migration or floats for money) — see the PR comment"
+          exit 1

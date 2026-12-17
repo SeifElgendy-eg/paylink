@@ -1,0 +1,19 @@
+name: Progress
+
+# Team dashboard, rebuilt from the 4 track files on every merge to main.
+# See it: Actions tab -> Progress -> latest run (summary). Or run it by hand.
+on:
+  push:
+    branches: [main]
+    paths: ["docs/progress/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  progress:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/progress_report.py >> "$GITHUB_STEP_SUMMARY"
