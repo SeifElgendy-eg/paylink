@@ -28,6 +28,23 @@ pub enum AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        // The schema enforces many rules itself (unique phone/email, one
+        // Idempotency-Key per customer, CHECKs). Those are the client's fault,
+        // not a server crash: duplicates -> 409, broken rules -> 400.
+        if let AppError::Database(sqlx::Error::Database(db)) = &self {
+            let (status, message) = if db.is_unique_violation() {
+                (StatusCode::CONFLICT, "already exists")
+            } else if db.is_check_violation()
+                || db.is_foreign_key_violation()
+                || matches!(db.kind(), sqlx::error::ErrorKind::NotNullViolation)
+            {
+                (StatusCode::BAD_REQUEST, "invalid data")
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+            };
+            return (status, Json(json!({ "error": message }))).into_response();
+        }
+
         let status = match &self {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,

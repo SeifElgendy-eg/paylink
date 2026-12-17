@@ -17,6 +17,12 @@ use uuid::Uuid;
 use crate::accounts_wallet::VerificationLevel;
 use crate::shared::money::Money;
 
+/// Everything the fraud rules look at.
+///
+/// Build it AFTER locking the customer's wallet (`SELECT ... FOR UPDATE`),
+/// inside the same transaction as the hold. Otherwise two payments sent at the
+/// same moment both read the same `paid_today` / `payments_in_window` and both
+/// pass — e.g. two 4,000 payments beating a 5,000 daily limit (FR-19).
 #[derive(Debug, Clone)]
 pub struct FraudContext {
     pub account_id: Uuid,

@@ -10,19 +10,23 @@ use std::sync::{Arc, Mutex};
 /// Use this for the DAILY limit and the DAILY totals report: "today" means
 /// Cairo midnight to Cairo midnight, not UTC (handles Egypt summer time too).
 pub fn cairo_day_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
-    let local_date = now.with_timezone(&Cairo).date_naive();
-    let start = Cairo
-        .from_local_datetime(&local_date.and_hms_opt(0, 0, 0).expect("valid midnight"))
-        .earliest()
-        .expect("Cairo midnight exists")
-        .with_timezone(&Utc);
-    let next = local_date.succ_opt().expect("date in range");
-    let end = Cairo
-        .from_local_datetime(&next.and_hms_opt(0, 0, 0).expect("valid midnight"))
-        .earliest()
-        .expect("Cairo midnight exists")
-        .with_timezone(&Utc);
-    (start, end)
+    let today = now.with_timezone(&Cairo).date_naive();
+    let tomorrow = today.succ_opt().expect("date in range");
+    (cairo_day_start(today), cairo_day_start(tomorrow))
+}
+
+/// First moment of a Cairo calendar day, in UTC. Usually midnight, but on the
+/// day Egypt starts summer time the clock jumps 00:00 -> 01:00, so midnight
+/// doesn't exist and the day starts at the first hour that does.
+fn cairo_day_start(date: chrono::NaiveDate) -> DateTime<Utc> {
+    (0..=2)
+        .find_map(|hour| {
+            Cairo
+                .from_local_datetime(&date.and_hms_opt(hour, 0, 0)?)
+                .earliest()
+        })
+        .expect("a Cairo day always has a real time within its first 2 hours")
+        .with_timezone(&Utc)
 }
 
 pub trait Clock: Send + Sync {

@@ -14,8 +14,10 @@ impl Config {
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(8080),
+            // No silent fallback: on a machine with its own Postgres on 5432 a
+            // default would quietly connect to the wrong database.
             database_url: std::env::var("DATABASE_URL")
-                .unwrap_or_else(|_| "postgres://paylink:paylink@localhost:5432/paylink".into()),
+                .expect("DATABASE_URL must be set (see .env; `cargo run` doesn't read .env)"),
             db_max_connections: std::env::var("DB_MAX_CONNECTIONS")
                 .ok()
                 .and_then(|n| n.parse().ok())

@@ -25,7 +25,7 @@ use crate::biller_integration::{
 use crate::fees_commissions::{FeeQuote, FeeService};
 use crate::fraud_checks::{FraudChecker, FraudContext, Rejection};
 use crate::shared::error::{AppError, AppResult};
-use crate::shared::money::{Money, dec};
+use crate::shared::money::{Money, dec, round_egp};
 
 // ------------------------------------------------------------------ wallet
 
@@ -81,6 +81,17 @@ impl FakeWallet {
             available: dec!(0),
             held: dec!(0),
         });
+        // Same rules the real schema enforces (ledger amount > 0, held never
+        // negative), so tests can't pass on bugs the database would reject.
+        if amount <= dec!(0) {
+            return Err(AppError::BadRequest("amount must be greater than 0".into()));
+        }
+        if matches!(kind, "capture" | "release_hold") && balance.held < amount {
+            return Err(AppError::BadRequest(format!(
+                "cannot {kind} {amount}: only {} is held",
+                balance.held
+            )));
+        }
         change(balance)?;
         self.calls.lock().unwrap().push(WalletCall {
             account_id,
@@ -152,6 +163,8 @@ impl WalletService for FakeWallet {
         amount: Money,
         _entry_type: LedgerEntryType,
         _reference: &str,
+        _payment_id: Option<Uuid>,
+        _refund_request_id: Option<Uuid>,
     ) -> AppResult<()> {
         self.update(account_id, "credit", amount, |b| {
             b.available += amount;
@@ -182,15 +195,16 @@ impl FeeService for FakeFees {
         _service_id: Uuid,
         bill_amount: Money,
     ) -> AppResult<FeeQuote> {
+        let service_fee = round_egp(self.fee);
         Ok(FeeQuote {
             bill_amount,
-            service_fee: self.fee,
-            total_amount: bill_amount + self.fee,
+            service_fee,
+            total_amount: bill_amount + service_fee,
         })
     }
 
     fn agent_commission(&self, service_fee: Money) -> Money {
-        service_fee * dec!(0.40)
+        round_egp(service_fee * dec!(0.40))
     }
 }
 
