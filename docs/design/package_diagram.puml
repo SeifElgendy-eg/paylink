@@ -1,0 +1,157 @@
+@startuml PayLink_Package_Diagram
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam linetype ortho
+skinparam nodesep 60
+skinparam ranksep 70
+skinparam defaultFontSize 13
+skinparam package {
+  BackgroundColor<<layer>> #F7F7F7
+  BorderColor<<layer>> #999999
+  BackgroundColor<<core>> #E8F1FB
+  BackgroundColor<<support>> #EEF7EC
+  BackgroundColor<<async>> #FFF4E0
+  BackgroundColor<<shared>> #F3EEFA
+  BackgroundColor<<external>> #FDECEC
+}
+
+title PayLink — Package Diagram (Rust modular monolith, Phase 2)
+
+' ============================================================
+' LAYER 1 — HTTP / ENTRY POINTS
+' ============================================================
+package "api  (Axum routers + utoipa OpenAPI)" <<layer>> as api {
+  package "auth_routes" as r_auth
+  package "wallet_routes" as r_wallet
+  package "catalog_admin_routes" as r_admin
+  package "payment_routes" as r_pay
+  package "callback_routes" as r_cb
+  package "support_routes" as r_support
+  package "recon_routes" as r_recon
+  package "middleware\n(JWT + RBAC, Idempotency-Key)" as r_mw
+}
+
+' ============================================================
+' LAYER 2 — DOMAIN MODULES  (each = handlers → service → repository)
+' ============================================================
+package "Domain modules" <<layer>> {
+
+  package "payment_processing" <<core>> as payment {
+    package "PaymentService\n(orchestrator)" as pay_svc
+    package "PaymentState\n<<State>>" as pay_state
+    package "RequeryScheduler\n(1 / 5 / 15 min)" as pay_sched
+  }
+
+  package "accounts_wallet" <<core>> as wallet {
+    package "AuthService" as w_auth
+    package "WalletService\n(ledger, holds, row locks)" as w_wallet
+  }
+
+  package "biller_integration" <<core>> as integration {
+    package "BillerAdapter trait\n<<Adapter>>" as bi_adapter
+    package "BillerFactory\n<<Factory>>" as bi_factory
+    package "electroco_v1 / electroco_v2\naquaco (SOAP) / topupnet" as bi_impls
+  }
+
+  package "biller_catalog" <<support>> as catalog
+  package "fees_commissions\nFeeCalculator <<Strategy>>" <<support>> as fees
+  package "fraud_checks\nFraudRule chain <<Chain of Resp.>>" <<support>> as fraud
+  package "audit\n(append-only)" <<support>> as audit
+
+  package "notifications\n<<Observer / consumer>>" <<async>> as notif
+  package "reconciliation\n<<Observer / consumer>>" <<async>> as recon
+}
+
+' ============================================================
+' LAYER 3 — SHARED KERNEL + INFRASTRUCTURE
+' ============================================================
+package "shared  (kernel)" <<shared>> as shared {
+  package "Money (rust_decimal)\nIds, AppError" as sh_types
+  package "events\nPaymentEvent + EventPublisher" as sh_events
+  package "db\nPgPool, SQLx migrations" as sh_db
+  package "config\n.env, runtime settings" as sh_cfg
+}
+
+' ============================================================
+' OUTSIDE THE APP PROCESS
+' ============================================================
+package "Infrastructure (docker-compose)" <<external>> as infra {
+  database "PostgreSQL 17" as pg
+  queue "RabbitMQ\n(payment.events)" as mq
+}
+
+package "mock_billers  (separate binaries)" <<external>> as mocks {
+  package "electroco_mock\n?delay_ms / ?force_fail" as m_e
+  package "aquaco_mock (SOAP)" as m_a
+  package "topupnet_mock\n(async callback)" as m_t
+}
+
+' ============================================================
+' DEPENDENCIES  (A ..> B  =  A uses B)
+' ============================================================
+' API layer only calls module services
+r_auth ..> wallet
+r_wallet ..> wallet
+r_admin ..> catalog
+r_admin ..> fees
+r_admin ..> fraud
+r_pay ..> payment
+r_cb ..> integration
+r_support ..> payment
+r_support ..> wallet
+r_recon ..> recon
+
+' Payment orchestration (the hub)
+payment ..> wallet : hold / release / charge
+payment ..> fraud : check(FraudContext)
+payment ..> fees : calculate fee + commission
+payment ..> catalog : service + required fields
+payment ..> integration : pay / query
+payment ..> audit
+payment ..> sh_events : publish
+
+' Callback path
+integration ..> payment : callback result\n(via PaymentResultHandler port)
+
+' Supporting modules
+fees ..> catalog
+fraud ..> wallet : block account
+catalog ..> audit
+fees ..> audit
+fraud ..> audit
+wallet ..> audit
+
+' Event-driven modules: depend on events, NOT on payment internals
+notif ..> sh_events : subscribe
+recon ..> sh_events : subscribe
+recon ..> payment : resolve Unknown → Failed/Completed\n(via public service API)
+
+' Kernel
+payment ..> sh_db
+wallet ..> sh_db
+audit ..> sh_db
+
+' Runtime (network) dependencies
+sh_db ..> pg : SQL
+sh_events ..> mq : AMQP (lapin)
+bi_impls ..> mocks : HTTP / SOAP
+m_t ..> r_cb : POST /callbacks/topupnet
+
+note bottom of shared
+  Every module depends on shared (types, db, config, events).
+  Those arrows are omitted to keep the picture readable.
+end note
+
+note right of integration
+  NFR-4 / Hard Case #8:
+  a new biller = one new adapter file
+  + one config row. Nothing outside
+  this package changes.
+end note
+
+note right of notif
+  Hard Case #5: notifications run
+  off the broker, so an SMS outage
+  never blocks a payment.
+end note
+@enduml

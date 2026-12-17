@@ -1,0 +1,82 @@
+//! Injectable clock so tests never sleep.
+//! Use `FixedClock` in tests for the 1/5/15-min re-query, the 60 s velocity
+//! window, the 10-min block, promotion dates and notification retries.
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono_tz::Africa::Cairo;
+use std::sync::{Arc, Mutex};
+
+/// Start and end (UTC) of the Cairo calendar day that contains `now`.
+/// Use this for the DAILY limit and the DAILY totals report: "today" means
+/// Cairo midnight to Cairo midnight, not UTC (handles Egypt summer time too).
+pub fn cairo_day_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let local_date = now.with_timezone(&Cairo).date_naive();
+    let start = Cairo
+        .from_local_datetime(&local_date.and_hms_opt(0, 0, 0).expect("valid midnight"))
+        .earliest()
+        .expect("Cairo midnight exists")
+        .with_timezone(&Utc);
+    let next = local_date.succ_opt().expect("date in range");
+    let end = Cairo
+        .from_local_datetime(&next.and_hms_opt(0, 0, 0).expect("valid midnight"))
+        .earliest()
+        .expect("Cairo midnight exists")
+        .with_timezone(&Utc);
+    (start, end)
+}
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// A clock you move by hand in tests.
+#[derive(Debug, Clone)]
+pub struct FixedClock(Arc<Mutex<DateTime<Utc>>>);
+
+impl FixedClock {
+    pub fn at(t: DateTime<Utc>) -> Self {
+        Self(Arc::new(Mutex::new(t)))
+    }
+
+    pub fn advance(&self, by: Duration) {
+        let mut t = self.0.lock().expect("clock poisoned");
+        *t += by;
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().expect("clock poisoned")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_clock_advances() {
+        let start = Utc::now();
+        let clock = FixedClock::at(start);
+        clock.advance(Duration::minutes(15));
+        assert_eq!(clock.now(), start + Duration::minutes(15));
+    }
+
+    #[test]
+    fn cairo_day_starts_at_cairo_midnight_not_utc() {
+        // 23:30 UTC on 17 Dec = 01:30 on 18 Dec in Cairo (UTC+2 in winter).
+        let now = Utc.with_ymd_and_hms(2026, 12, 17, 23, 30, 0).unwrap();
+        let (start, end) = cairo_day_bounds(now);
+        assert_eq!(start, Utc.with_ymd_and_hms(2026, 12, 17, 22, 0, 0).unwrap());
+        assert_eq!(end, Utc.with_ymd_and_hms(2026, 12, 18, 22, 0, 0).unwrap());
+    }
+}
