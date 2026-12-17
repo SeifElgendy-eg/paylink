@@ -14,15 +14,20 @@ clever code.
 ## 1. Start of every session
 
 1. Ask the person which track they are on (1–4) if they haven't said.
-2. Read their track file: `docs/progress/track-<N>-*.md` — it has their TODO
+2. `git checkout main && git pull` before starting new work — other tracks
+   merge every couple of hours. If `migrations/` changed and the person's local
+   database complains, drop and recreate it (never edit the migrations).
+3. Read their track file: `docs/progress/track-<N>-*.md` — it has their TODO
    list, blockers and recent updates.
-3. Read the module contract(s) they own: `src/<module>/mod.rs`.
-4. Read only the parts of these you need:
+4. Read the module contract(s) they own: `src/<module>/mod.rs`, and §4b
+   (database rules) before writing any query.
+5. Read only the parts of these you need:
    - `docs/design/` — package, ER, class, state and sequence diagrams (PlantUML)
    - `docs/requirements.md` — FRs, NFRs, business rules, 8 hard cases
    - `docs/user-stories.md` — Given/When/Then acceptance criteria (= your tests)
    - `docs/contracts/mock-billers.md` — biller request/response formats
-5. Pick the next unchecked item in their TODO list (or the one they name).
+   - `migrations/` — the actual schema
+6. Pick the next unchecked item in their TODO list (or the one they name).
 
 ---
 
@@ -44,9 +49,10 @@ Add a crate only if the task needs it, and say so in the PR description.
 | 1 Core ledger, login, audit, demo page, NetCo | Person 1 | `src/accounts_wallet/`, `src/audit/`, `src/app.rs` middleware, `static/`, NetCo files in `src/biller_integration/netco*` + `mock_billers/netco/` | accounts, wallets, top_ups, ledger_entries, audit_logs |
 | 2 Catalog, fees, fraud, refunds, daily totals | Person 2 | `src/biller_catalog/`, `src/fees_commissions/`, `src/fraud_checks/`, refund files in `src/payment_processing/refunds*` | billers, biller_services, fee_rules, promotions, commissions, fraud_rules, refund_requests |
 | 3 Payment engine + adapters | Person 3 | `src/payment_processing/` (except refunds), `src/biller_integration/` (except ElectroCo v2 + NetCo) | payments |
-| 4 Events, reconciliation, mocks, DevOps, v2 change | Person 4 | `src/notifications/`, `src/reconciliation/`, `src/shared/events.rs` impls, `mock_billers/`, `src/biller_integration/electroco_v2*`, `docker-compose.yml`, `Dockerfile`, `.github/workflows/`, `README.md` | notifications, reconciliation_reports, reconciliation_discrepancies |
+| 4 Events, reconciliation, mocks, DevOps, v2 change | Person 4 (Shade) | `src/notifications/`, `src/reconciliation/`, `src/shared/events.rs` impls, `mock_billers/`, `src/biller_integration/electroco_v2*`, `docker-compose.yml`, `Dockerfile`, `.github/workflows/`, `README.md` | notifications, reconciliation_reports, reconciliation_discrepancies |
 
-**Reviewer for every PR: Shade (Mohamed Hesham).**
+**Reviewer for every PR: Shade (Mohamed Hesham).** Shade also owns Track 4,
+and GitHub doesn't let him approve his own PRs — any teammate approves those.
 
 ### Editing rules
 - Edit only your person's folders. If a change is needed elsewhere, **stop and
@@ -58,8 +64,15 @@ Add a crate only if the task needs it, and say so in the PR description.
 - `src/app.rs` already merges every module's `routes::router()`. You add
   endpoints in **your own** `routes.rs`; you don't need to touch `app.rs`.
 - **Never change the database schema** to make code or a test work. The
-  schema is in `migrations/`. If something is missing, tell the person — new
-  columns go in a NEW migration agreed with the group, never by editing an old one.
+  schema is in `migrations/` and is merged. If something is missing, tell the
+  person — new columns go in a NEW migration agreed with the group:
+  - **Never edit a merged migration** (0001–0007). SQLx checks their contents;
+    an edit breaks every database that already ran it, and CI fails.
+  - New files are numbered after the last one: **0008+** (Track 2's seed data
+    is next).
+  - **Additive only:** add tables/columns/indexes; don't drop or rename.
+    The app runs migrations on startup, and a rollback runs an older release
+    against the newer database.
 - Never edit another track's tests.
 
 ---
@@ -99,6 +112,37 @@ Add a crate only if the task needs it, and say so in the PR description.
 14. **Shared test data** (billers, services, fee rules, fraud limits) comes
     from the seed migration owned by Track 2. Don't invent your own billers in
     tests — use the seeded ones.
+
+---
+
+## 4b. The database (merged — know these before writing a query)
+
+The database enforces several rules itself. Code that breaks them gets a
+constraint error, so design for them:
+
+- **Ledger amounts are always > 0; the type decides the direction.**
+  `TOP_UP`, `REFUND`, `COMMISSION`, `FEE_INCOME` add to available ·
+  `HOLD` moves available → held · `RELEASE_HOLD` moves held → available ·
+  `FINAL_CHARGE` removes from held. (Doc comment on `LedgerEntryType`.)
+- **One ledger entry per (payment, type)** and one per top-up — the database
+  blocks double charges (hard case #6). A failed payment gets `RELEASE_HOLD`,
+  never `REFUND`; `REFUND` is only for an approved refund request on a
+  Completed payment (one per payment).
+- **`payments.total_amount = bill_amount + service_fee`** (CHECK).
+- **Audit:** `actor_type = 'USER'` requires `actor_account_id`; UPDATE,
+  DELETE and TRUNCATE on `audit_logs` are blocked by a trigger.
+- **Status/type columns are VARCHAR + CHECK** with exactly the Rust enum
+  values in SCREAMING_SNAKE_CASE (`'FUNDS_HELD'`, `'SENT_TO_BILLER'`). Use the
+  enums with sqlx, never string literals typed by hand.
+- **Fee income and commissions** are booked to the SYSTEM wallet: use
+  `accounts_wallet::SYSTEM_ACCOUNT_ID` / `SYSTEM_WALLET_ID`, never a copied
+  UUID. The SYSTEM account is blocked and can't log in.
+
+**Running it locally:** `docker compose up -d postgres`, then tests use
+`DATABASE_URL` from `.env` (`#[sqlx::test]` creates a fresh database per test).
+If port 5432 is already taken on your machine (e.g. a system Postgres), start
+the container on another port and `export DATABASE_URL=...:<port>/paylink` —
+don't change the committed `.env` or compose ports.
 
 ---
 
@@ -174,6 +218,9 @@ Do **not** edit `TODO.md` or `docs/prompt-log.md`. Both are automatic:
   for money and the progress file. Fix every ❌ before asking for review;
   explain any ⚠️ in the PR description. Shade then only reviews the logic.
 - PRs that only change docs (progress file, ADRs, report) skip the Rust build.
+- **Merge with a normal merge commit, never squash** — squashing collapses
+  the `test (red)` → `feat (green)` commits, and that order is our graded TDD
+  evidence.
 - Rebase on `main` before opening the PR if others merged contract changes.
 
 ---
