@@ -368,3 +368,105 @@ async fn fraud_rule_chain_order_is_unique(pool: PgPool) {
         "two rules with the same chain_order must be rejected"
     );
 }
+
+async fn insert_payment_ledger_entry(
+    pool: &PgPool,
+    payment: Uuid,
+    entry_type: &str,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO ledger_entries (wallet_id, payment_id, type, amount, reference)
+         VALUES ($1, $2, $3, 102.50, 'schema-test') RETURNING id",
+    )
+    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(payment)
+    .bind(entry_type)
+    .fetch_one(pool)
+    .await
+}
+
+async fn insert_top_up_ledger_entry(pool: &PgPool, top_up: Uuid) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO ledger_entries (wallet_id, top_up_id, type, amount, reference)
+         VALUES ($1, $2, 'TOP_UP', 10.00, 'schema-test') RETURNING id",
+    )
+    .bind(Uuid::parse_str(SYSTEM_WALLET_ID).unwrap())
+    .bind(top_up)
+    .fetch_one(pool)
+    .await
+}
+
+#[sqlx::test]
+async fn second_final_charge_for_same_payment_is_rejected(pool: PgPool) {
+    let customer = insert_account(&pool, "01000000001", "a@example.com")
+        .await
+        .unwrap();
+    let service = insert_biller_service(&pool).await;
+    let payment = insert_payment(&pool, customer, service, "key-1", "COMPLETED")
+        .await
+        .unwrap();
+
+    insert_payment_ledger_entry(&pool, payment, "HOLD")
+        .await
+        .unwrap();
+    insert_payment_ledger_entry(&pool, payment, "FINAL_CHARGE")
+        .await
+        .expect("first final charge is allowed");
+    assert!(
+        insert_payment_ledger_entry(&pool, payment, "FINAL_CHARGE")
+            .await
+            .is_err(),
+        "a second FINAL_CHARGE for the same payment must be rejected"
+    );
+}
+
+#[sqlx::test]
+async fn second_ledger_row_for_same_top_up_is_rejected(pool: PgPool) {
+    let top_up = insert_top_up(&pool, "10.00").await.unwrap();
+
+    insert_top_up_ledger_entry(&pool, top_up)
+        .await
+        .expect("first ledger row for the top-up is allowed");
+    assert!(
+        insert_top_up_ledger_entry(&pool, top_up).await.is_err(),
+        "a second ledger row for the same top-up must be rejected"
+    );
+}
+
+#[sqlx::test]
+async fn payment_total_must_equal_bill_plus_fee(pool: PgPool) {
+    let customer = insert_account(&pool, "01000000001", "a@example.com")
+        .await
+        .unwrap();
+    let service = insert_biller_service(&pool).await;
+
+    insert_payment_with_amounts(&pool, customer, service, "100.00", "2.50", "102.50")
+        .await
+        .expect("total = bill + fee is allowed");
+    let result =
+        insert_payment_with_amounts(&pool, customer, service, "100.00", "2.50", "100.00").await;
+    assert!(result.is_err(), "total != bill + fee must be rejected");
+}
+
+#[sqlx::test]
+async fn user_audit_entry_needs_an_actor_account(pool: PgPool) {
+    let insert = |actor: Option<Uuid>| {
+        sqlx::query(
+            "INSERT INTO audit_logs (actor_account_id, actor_type, action, entity_type, entity_id, reason)
+             VALUES ($1, 'USER', 'TEST', 'account', gen_random_uuid(), 'schema test')",
+        )
+        .bind(actor)
+        .execute(&pool)
+    };
+    let user = insert_account(&pool, "01000000001", "a@example.com")
+        .await
+        .unwrap();
+
+    insert(Some(user))
+        .await
+        .expect("USER action with an account is allowed");
+    assert!(
+        insert(None).await.is_err(),
+        "USER action without actor_account_id must be rejected"
+    );
+}
