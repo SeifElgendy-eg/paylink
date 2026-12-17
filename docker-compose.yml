@@ -1,8 +1,30 @@
-# TBD: database service not chosen yet
 services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: paylink
+      POSTGRES_PASSWORD: paylink
+      POSTGRES_DB: paylink
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paylink -d paylink"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
   app:
     build: .
     environment:
-      PORT: ${APP_PORT}
+      APP_PORT: ${APP_PORT}
+      DATABASE_URL: postgres://paylink:paylink@postgres:5432/paylink
     ports:
       - "${APP_PORT}:${APP_PORT}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
