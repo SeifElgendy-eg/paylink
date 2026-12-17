@@ -4,10 +4,10 @@ name: Diagrams
 # Download the images (for the report) from the run's "diagrams" artifact.
 on:
   pull_request:
-    paths: ["docs/design/**"]
+    paths: ["docs/design/**", ".github/workflows/diagrams.yml"]
   push:
     branches: [main]
-    paths: ["docs/design/**"]
+    paths: ["docs/design/**", ".github/workflows/diagrams.yml"]
   workflow_dispatch:
 
 permissions:
@@ -23,15 +23,26 @@ jobs:
         run: |
           mkdir -p rendered
           files=$(find docs/design -name '*.puml' | sort)
+          count=$(echo "$files" | wc -l)
           echo "$files"
           for fmt in svg png; do
+            # Paths are inside the container: the repo is mounted at /data.
             docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/data" -w /data \
-              plantuml/plantuml:1.2025.4 -t"$fmt" -failfast2 -o "$PWD/rendered" $files \
+              plantuml/plantuml:1.2025.4 -t"$fmt" -failfast2 -o /data/rendered $files \
               || { echo "::error::A diagram failed to render — see the log above"; exit 1; }
           done
           ls -la rendered
+          # PlantUML exits 0 even when it can't write a file, so check the
+          # images really exist: one SVG and one PNG per diagram.
+          for fmt in svg png; do
+            made=$(find rendered -name "*.$fmt" | wc -l)
+            if [ "$made" -ne "$count" ]; then
+              echo "::error::Expected $count .$fmt files, got $made"
+              exit 1
+            fi
+          done
           {
-            echo "## Rendered diagrams"
+            echo "## Rendered $count diagrams"
             for f in rendered/*.png; do echo "- $(basename "$f")"; done
             echo
             echo "Download them from the **diagrams** artifact below."
@@ -41,3 +52,4 @@ jobs:
         with:
           name: diagrams
           path: rendered/
+          if-no-files-found: error
