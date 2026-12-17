@@ -1,0 +1,117 @@
+name: CD (local deploy)
+
+# Runs after CI succeeds on main, or by hand from the Actions tab.
+# "Local deploy" = the whole stack runs on the GitHub runner with docker compose.
+#
+#   1. Build the new app image, push it to GHCR as :<sha>
+#   2. Start the last good release (:stable) — what's "in production" now
+#   3. Replace it with :<sha> and check GET /health
+#   4. Healthy  -> promote :<sha> to :stable
+#      Unhealthy -> roll back to :stable, check health again, fail the run
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      simulate_bad_release:
+        description: "Deploy a deliberately broken release to demo the rollback"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cd-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy with health check + rollback
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push release image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.SHA }}
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
+
+      - name: Start database
+        run: docker compose up -d --no-build --wait postgres
+
+      - name: Start current stable release
+        id: stable
+        run: |
+          set -a; source .env; set +a
+          if docker pull "$IMAGE:stable"; then
+            PAYLINK_IMAGE="$IMAGE:stable" docker compose up -d --no-build app
+            scripts/wait-for-health.sh
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No :stable image yet (first deploy) — nothing to roll back to."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy new release
+        id: deploy
+        continue-on-error: true
+        env:
+          PAYLINK_IMAGE: ${{ env.IMAGE }}:${{ env.SHA }}
+          # Simulated bad release: point the app at a database that doesn't
+          # exist, so startup migrations fail and the health check fails.
+          APP_DATABASE_URL: ${{ inputs.simulate_bad_release && 'postgres://paylink:paylink@no-such-host:5432/paylink' || '' }}
+        run: |
+          set -a; source .env; set +a
+          [ -z "$APP_DATABASE_URL" ] && unset APP_DATABASE_URL
+          docker compose up -d --no-build --force-recreate app
+          scripts/wait-for-health.sh
+
+      - name: Promote to stable
+        if: steps.deploy.outcome == 'success'
+        run: |
+          docker tag "$IMAGE:$SHA" "$IMAGE:stable"
+          docker push "$IMAGE:stable"
+          echo "### ✅ Deployed \`${SHA::7}\` — healthy, promoted to :stable" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back
+        if: steps.deploy.outcome != 'success'
+        run: |
+          set -a; source .env; set +a
+          if [ "${{ steps.stable.outputs.exists }}" != "true" ]; then
+            echo "### ❌ Deploy of \`${SHA::7}\` failed and there is no :stable to roll back to" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          unset APP_DATABASE_URL
+          PAYLINK_IMAGE="$IMAGE:stable" docker compose up -d --no-build --force-recreate app
+          scripts/wait-for-health.sh
+          echo "### ↩️ Deploy of \`${SHA::7}\` was unhealthy — rolled back to :stable (healthy)" >> "$GITHUB_STEP_SUMMARY"
+          # Fail the run so the bad release is visible on the Actions tab.
+          exit 1
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v

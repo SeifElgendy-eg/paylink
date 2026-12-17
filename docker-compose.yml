@@ -17,9 +17,13 @@ services:
 
   app:
     build: .
+    # CD sets PAYLINK_IMAGE to a released image (and runs with --no-build) so it
+    # can deploy a new version or roll back to the last good one.
+    image: ${PAYLINK_IMAGE:-paylink-app:local}
     environment:
       APP_PORT: ${APP_PORT}
-      DATABASE_URL: postgres://paylink:paylink@postgres:5432/paylink
+      DATABASE_URL: ${APP_DATABASE_URL:-postgres://paylink:paylink@postgres:5432/paylink}
+      RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${APP_PORT}:${APP_PORT}"
     depends_on:
