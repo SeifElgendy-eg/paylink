@@ -21,10 +21,10 @@ This file is the overview of what's needed; nobody has to keep it in sync.
 - [x] Design diagrams updated for gaps 2–4 (`docs/design/`)
 - [x] Repo skeleton, module contracts, master prompt
 - [x] Test fakes (`src/testing/`) + Cairo-day helper + report/ADR/demo templates
-- [ ] DB migrations pushed to `migrations/` + Postgres in compose
+- [x] DB migrations pushed to `migrations/` + Postgres in compose
 - [ ] Seed data migration: billers, services, fee + fraud rules (Track 2)
 - [ ] Mock biller contracts agreed (`docs/contracts/mock-billers.md`)
-- [ ] CI runs DB tests
+- [x] CI runs DB tests
 
 ## 8 hard cases (one automated test each)
 - [ ] #1 Duplicate payment request — Track 3
