@@ -57,7 +57,15 @@ jobs:
   # never add a `name:` to these two jobs or rename them, or merges get stuck.
   build-lint-test:
     needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name == 'push'
+    # Run unless the filter positively said "docs only". If the filter job
+    # itself breaks, run anyway — a skipped required check counts as passed,
+    # so skipping on error would let untested code into main.
+    if: >-
+      always() && (
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.code == 'true' ||
+        github.event_name == 'push'
+      )
     runs-on: ubuntu-latest
     services:
       postgres:
