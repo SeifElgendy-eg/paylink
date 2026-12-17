@@ -49,9 +49,28 @@ package "accounts_wallet" {
   class LedgerEntry {
     +id: Uuid
     +entry_type: LedgerEntryType
-    +amount: Decimal
+    +amount: Decimal  (always > 0; type gives the direction)
     +reference: String
     +created_at: DateTime
+  }
+
+  interface WalletService <<trait>> {
+    +balance(conn, account_id): WalletBalance
+    +hold(conn, account_id, amount, payment_id)
+    +release_hold(conn, account_id, amount, payment_id)
+    +capture(conn, account_id, amount, payment_id)
+    +credit(conn, account_id, amount, entry_type, reference,\n  payment_id: Option<Uuid>, refund_request_id: Option<Uuid>)
+  }
+  note bottom of WalletService
+    Public contract used by Tracks 2 and 3.
+    Every call takes the caller's open transaction (conn),
+    so ledger + audit rows commit together (NFR-5).
+    SYSTEM_ACCOUNT_ID / SYSTEM_WALLET_ID receive fee income.
+  end note
+
+  class WalletBalance {
+    +available: Decimal
+    +held: Decimal
   }
 
   class JwtClaims <<new>> {
@@ -221,6 +240,20 @@ package "fees_commissions" {
     +end_date: DateTime
     +is_active(now: DateTime): bool
   }
+  interface FeeService <<trait>> {
+    +quote(db, service_id, bill_amount): FeeQuote
+    +agent_commission(service_fee): Decimal
+  }
+  note bottom of FeeService
+    Public contract used by Payment Processing.
+    Reads fee_rules / promotions on every call (FR-24);
+    every amount comes back rounded with round_egp.
+  end note
+  class FeeQuote {
+    +bill_amount: Decimal
+    +service_fee: Decimal
+    +total_amount: Decimal
+  }
   class Commission {
     +id: Uuid
     +rate: Decimal = 0.40
@@ -242,6 +275,9 @@ package "fraud_checks" {
     +max_count: Option<i16>
     +window_seconds / block_minutes: Option<i32>
   }
+  interface FraudChecker <<trait>> {
+    +check(ctx: &FraudContext): Result<(), Rejection>
+  }
   interface FraudRule <<trait>> {
     +check(ctx: &FraudContext): Result<(), Rejection>
   }
@@ -254,6 +290,7 @@ package "fraud_checks" {
   class VelocityRule
   class SinglePaymentLimitRule
   class DailyLimitRule
+  note "Build FraudContext AFTER locking the wallet,\nin the same transaction as the hold\n(two payments at once can't beat the daily limit)." as N_FRAUD_CTX
   class FraudContext {
     +account: Account
     +amount: Decimal
@@ -265,6 +302,25 @@ package "fraud_checks" {
 ' ============================================================
 ' NOTIFICATIONS / RECONCILIATION  —  Observer (event-driven)
 ' ============================================================
+package "shared" {
+  interface Clock <<trait>> {
+    +now(): DateTime<Utc>
+  }
+  class SystemClock
+  class FixedClock {
+    +advance(by: Duration)
+  }
+  note "cairo_day_bounds(now): daily limit +\ndaily totals use the Cairo day" as N_CAIRO
+}
+
+package "testing (test-only fakes)" {
+  class FakeWallet
+  class FakeFees
+  class AllowAllFraud
+  class RejectAllFraud
+  class FakeBiller
+}
+
 package "events (shared)" {
   class PaymentEvent {
     +payment_id: Uuid
@@ -279,6 +335,8 @@ package "events (shared)" {
     +on_event(e: &PaymentEvent)
   }
   class RabbitMqPublisher
+  class InMemoryPublisher
+
 }
 
 package "notifications" {
@@ -492,9 +550,29 @@ NotificationSubscriber ..> Notification : creates
 ReconciliationSubscriber ..> ReconciliationReport : updates
 
 ' Orchestrator wiring
-PaymentService --> FraudRuleChain
-PaymentService --> FeeRule
+PaymentService --> FraudChecker
+PaymentService --> FeeService
+PaymentService --> WalletService
 PaymentService --> BillerFactory
 PaymentService --> EventPublisher
+PaymentService --> Clock
+
+' Contracts (depend on the trait, never on another track's struct)
+FraudChecker <|.. FraudRuleChain
+FeeService ..> FeeRule : reads current rules
+FeeService ..> FeeQuote : returns
+WalletService ..> WalletBalance : returns
+WalletService ..> LedgerEntry : writes
+N_FRAUD_CTX .. FraudContext
+EventPublisher <|.. InMemoryPublisher
+
+' Test fakes stand in for other tracks' code until it's merged
+WalletService <|.. FakeWallet
+FeeService <|.. FakeFees
+FraudChecker <|.. AllowAllFraud
+FraudChecker <|.. RejectAllFraud
+BillerAdapter <|.. FakeBiller
+Clock <|.. SystemClock
+Clock <|.. FixedClock
 PaymentService ..> Payment : manages
 @enduml

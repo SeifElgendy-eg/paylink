@@ -57,4 +57,18 @@ note right of Unknown
   directly to Refunded. Held funds are
   returned only via Unknown -> Failed -> Refunded.
 end note
+
+note left of Initiated
+  History (FR-20): each state happens at most once,
+  so entering a state stamps its own column on
+  payments (initiated_at, funds_held_at, … refunded_at).
+  No history table.
+end note
+
+note right of Refunded
+  Refunded = hold released (RELEASE_HOLD).
+  A refund request on a Completed payment (FR-27)
+  is NOT this state: the payment stays Completed
+  and gets a REFUND ledger entry instead.
+end note
 @enduml

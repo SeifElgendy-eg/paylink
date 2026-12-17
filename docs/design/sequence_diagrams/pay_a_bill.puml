@@ -10,83 +10,110 @@ participant "Fraud Checks" as Fraud
 participant "Accounts & Wallet" as Wallet
 participant "Biller Integration\n(Adapter)" as Biller
 participant "Audit Log" as Audit
-participant "Notifications" as Notif
+queue "Event broker\n(RabbitMQ)" as Broker
 
-User -> Pay : POST /payments (idempotencyKey, billerServiceId, inputData, amount)
+User -> Pay : POST /payments + Idempotency-Key\n(billerServiceId, inputData, amount)
 
-Pay -> Pay : Check idempotencyKey
-break Duplicate idempotencyKey
-  Pay --> User : Return original payment result
+Pay -> Pay : Look up (customer, Idempotency-Key)
+break Same key, same body (request_hash matches)
+  Pay --> User : Return the original payment result
+end
+break Same key, different body
+  Pay --> User : 409 Conflict
 end
 
-Pay -> Fees : calculateFee(billerServiceId, amount)
-Fees --> Pay : serviceFee (checks active Promotion)
+Pay -> Fees : quote(billerServiceId, amount)
+Fees --> Pay : FeeQuote (serviceFee rounded to piasters,\nactive Promotion = 0.00)
 
-Pay -> Pay : Create Payment (status = INITIATED)
+Pay -> Pay : Create Payment (status = INITIATED, initiated_at)
 
-Pay -> Fraud : validate(accountId, totalAmount)
+== One database transaction: lock → check → hold ==
+
+Pay -> Wallet : lock customer's wallet\n(SELECT … FOR UPDATE)
+note right of Wallet
+  Locked BEFORE the fraud check, so two payments
+  sent at the same moment can't both read the same
+  "paid today" total (FR-19, hard case #4).
+end note
+
+Pay -> Pay : Build FraudContext\n(paid today in the Cairo day,\npayments in velocity window)
+Pay -> Fraud : check(FraudContext)
 note right of Fraud
-  Checks: blocked status,
-  velocity (>5 in 60s),
-  daily & single limits
+  Chain of Responsibility, in fraud_rules.chain_order:
+  blocked account → velocity (>5 in 60 s)
+  → single payment 5..10,000 → daily limit
 end note
 
 break Fraud check fails
-  Fraud --> Pay : Rejected (reason)
-  Pay -> Pay : transitionTo(REJECTED)
-  Pay --> User : 400 Rejected (reason)
+  Fraud --> Pay : Rejection (rule, clear reason)
+  Pay -> Pay : transitionTo(REJECTED), rejected_at
+  Pay --> User : 422 Rejected (reason)
 end
-Fraud --> Pay : Approved
+Fraud --> Pay : Pass
 
-Pay -> Wallet : holdFunds(walletId, totalAmount, paymentRef)
-Wallet -> Wallet : Compute available balance from LedgerEntries
+Pay -> Wallet : hold(account, totalAmount, paymentId)
+Wallet -> Wallet : available = sum of LedgerEntries
 
 break Insufficient funds
-  Wallet --> Pay : InsufficientFundsError
-  Pay -> Pay : transitionTo(REJECTED)
-  Pay --> User : 400 Insufficient funds
+  Wallet --> Pay : Rejected
+  Pay -> Pay : transitionTo(REJECTED), rejected_at
+  Pay --> User : 422 Insufficient funds
 end
 
-Wallet -> Wallet : Insert LedgerEntry (type = HOLD, -totalAmount)
+Wallet -> Wallet : Insert LedgerEntry\n(type = HOLD, amount = total > 0:\navailable → held)
+Wallet -> Audit : record(USER, "FUNDS_HELD", paymentId)
 Wallet --> Pay : Hold confirmed
-Pay -> Pay : transitionTo(FUNDS_HELD)
+Pay -> Pay : transitionTo(FUNDS_HELD), funds_held_at
 
-Pay -> Pay : transitionTo(SENT_TO_BILLER)
-Pay -> Biller : submitPayment(paymentRef, inputData, billAmount)
+== Commit ==
 
-alt Biller confirms (within 10s)
-  Biller --> Pay : Confirmed
-  Pay -> Pay : transitionTo(COMPLETED)
-  Pay -> Wallet : finalizeCharge(walletId, totalAmount, serviceFee)
-  Wallet -> Wallet : Insert LedgerEntry (FINAL_CHARGE)
-  Wallet -> Wallet : Insert LedgerEntry (FEE_INCOME)
-  opt Processed by Agent
-    Pay -> Fees : calculateCommission(serviceFee)
-    Fees --> Pay : commissionAmount (40%)
-    Pay -> Wallet : creditAgent(agentWalletId, commissionAmount)
-    Wallet -> Wallet : Insert LedgerEntry (COMMISSION)
+Pay -> Pay : transitionTo(SENT_TO_BILLER), sent_to_biller_at
+Pay -> Biller : pay(reference, inputData, billAmount)
+
+alt Biller confirms (within 10 s)
+  Biller --> Pay : BillerResult (SUCCESS, biller_reference)
+  Pay -> Pay : transitionTo(COMPLETED), completed_at,\nresolved_by = DIRECT
+  Pay -> Wallet : capture(customer, total, paymentId)
+  Wallet -> Wallet : Insert LedgerEntry (FINAL_CHARGE: held → out)
+  Pay -> Wallet : credit(SYSTEM_ACCOUNT_ID, serviceFee,\nFEE_INCOME, paymentId)
+  opt Processed by an Agent
+    Pay -> Fees : agent_commission(serviceFee)
+    Fees --> Pay : 40% of fee (rounded)
+    Pay -> Wallet : credit(agent, commission,\nCOMMISSION, paymentId)
   end
-  Pay -> Audit : log(actorId, "PAYMENT_COMPLETED", paymentId, reason)
-  Pay ->> Notif : sendAsync(customerId, SMS + PUSH, "Payment successful")
-  Pay --> User : 200 Payment Completed
+  note right of Wallet
+    One ledger entry per (payment, type):
+    the database rejects a second FINAL_CHARGE /
+    FEE_INCOME / COMMISSION for the same payment.
+  end note
+  Pay -> Audit : record(SYSTEM, "PAYMENT_COMPLETED", paymentId)
+  Pay ->> Broker : publish(PaymentEvent COMPLETED)
+  Pay --> User : 200 Payment completed
 
 else Biller refuses
-  Biller --> Pay : Refused (errorCode)
-  Pay -> Pay : transitionTo(FAILED, failureReason)
-  ref over Pay, Wallet, Audit, Notif
+  Biller --> Pay : BillerResult (REFUSED, error code)
+  Pay -> Pay : transitionTo(FAILED), failed_at,\nbiller_response_code
+  ref over Pay, Wallet, Audit, Broker
     Refund a Failed Payment (Diagram 2)
   end ref
-  Pay --> User : 422 Payment Failed (reason)
+  Pay --> User : 422 Payment failed (reason)
 
-else Timeout (> 10s)
-  Biller --x Pay : Timeout
-  Pay -> Pay : transitionTo(UNKNOWN)
+else Timeout (> 10 s)
+  Biller --x Pay : BillerError::Timeout
+  Pay -> Pay : transitionTo(UNKNOWN), unknown_at,\nnext_requery_at = now + 1 min
   note right of Pay
     Money stays HELD.
-    Scheduled for retry at 1, 5, 15 min
-    (or nightly reconciliation).
+    Re-query at 1, 5, 15 min, then wait for
+    the nightly settlement file (reconciliation).
   end note
-  Pay -> Audit : log(system, "PAYMENT_UNKNOWN", paymentId, "Biller timeout")
-  Pay --> User : 202 Payment Processing (status = UNKNOWN)
+  Pay -> Audit : record(SYSTEM, "PAYMENT_UNKNOWN", paymentId, "biller timeout")
+  Pay ->> Broker : publish(PaymentEvent UNKNOWN)
+  Pay --> User : 202 Payment processing (status = UNKNOWN)
 end
+
+note over Broker
+  Notifications and Reconciliation subscribe to these events
+  (Observer). An SMS outage never blocks or rolls back
+  the payment (hard case #5).
+end note
 @enduml

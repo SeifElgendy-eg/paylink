@@ -3,44 +3,54 @@ autonumber
 skinparam sequenceMessageAlign center
 skinparam responseMessageBelowArrow true
 
-participant "Trigger\n(Biller Adapter / Retry Job / Reconciliation)" as Trigger
+participant "Trigger\n(Biller Adapter / Callback /\nRe-query Job / Reconciliation)" as Trigger
 participant "Payment Processing" as Pay
 participant "Accounts & Wallet" as Wallet
 participant "Audit Log" as Audit
+queue "Event broker\n(RabbitMQ)" as Broker
 participant "Notifications" as Notif
 actor "Customer" as Customer
 
-Trigger -> Pay : markPaymentFailed(paymentRef, failureReason)
+Trigger -> Pay : BillerResult REFUSED / "not paid"\n(paymentRef, reason)
 
-Pay -> Pay : Load Payment & verify status\n(must be SENT_TO_BILLER or UNKNOWN)
+Pay -> Pay : Load Payment & check the state rules\n(only SENT_TO_BILLER or UNKNOWN may fail)
 
-alt Already REFUNDED or COMPLETED (Duplicate callback/event)
-  Pay -> Audit : log(system, "DUPLICATE_FAILURE_IGNORED", paymentId, reason)
+alt Already FAILED, REFUNDED or COMPLETED (duplicate callback/event)
+  Pay -> Audit : record(SYSTEM, "DUPLICATE_RESULT_IGNORED", paymentId, reason)
   Pay --> Trigger : Ignored (idempotent)
-else Valid transition to FAILED
-  Pay -> Pay : transitionTo(FAILED, failureReason)
-
-  Pay -> Wallet : releaseHold(walletId, totalAmount, paymentRef)
-  Wallet -> Wallet : Insert LedgerEntry (type = RELEASE_HOLD, +totalAmount)
+else Valid: move to FAILED, then REFUNDED
+  == One database transaction ==
+  Pay -> Pay : transitionTo(FAILED), failed_at,\nfailure_reason, biller_response_code
+  Pay -> Wallet : release_hold(customer, totalAmount, paymentId)
+  Wallet -> Wallet : Insert LedgerEntry\n(type = RELEASE_HOLD, amount = total > 0:\nheld → available)
   note right of Wallet
-    Available balance increases automatically
-    when computed from LedgerEntries.
+    The money was only HELD, never taken, so this is
+    RELEASE_HOLD — never a REFUND entry. REFUND is only
+    for an approved refund request on a COMPLETED
+    payment (FR-27). The one-entry-per-(payment, type)
+    index stops a second release.
   end note
   Wallet --> Pay : Hold released
+  Pay -> Pay : transitionTo(REFUNDED), refunded_at
+  Pay -> Audit : record(SYSTEM, "PAYMENT_REFUNDED", paymentId, reason)
+  == Commit ==
 
-  Pay -> Pay : transitionTo(REFUNDED)
-  Pay -> Audit : log(system, "PAYMENT_REFUNDED", paymentId, failureReason)
+  Pay ->> Broker : publish(PaymentEvent REFUNDED, reason)
+  Pay --> Trigger : Refunded
 
-  Pay ->> Notif : sendAsync(customerId, SMS + PUSH, failureReason)
+  Broker ->> Notif : PaymentEvent (Observer)
   activate Notif
-  loop Up to 3 retries if provider fails
-    Notif -> Customer : Deliver SMS & Push notification
+  loop Up to 3 retries if the provider fails
+    Notif -> Customer : SMS + push with a clear reason
   end
   alt All retries fail
-    Notif -> Notif : Mark Notification as UNDELIVERED
+    Notif -> Notif : Mark Notification UNDELIVERED
   end
   deactivate Notif
-
-  Pay --> Trigger : Refunded
 end
+
+note over Pay
+  Never UNKNOWN → REFUNDED directly:
+  always UNKNOWN → FAILED → REFUNDED.
+end note
 @enduml
