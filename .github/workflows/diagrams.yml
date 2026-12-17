@@ -4,10 +4,10 @@ name: Diagrams
 # Download the images (for the report) from the run's "diagrams" artifact.
 on:
   pull_request:
-    paths: ["docs/design/**"]
+    paths: ["docs/design/**", ".github/workflows/diagrams.yml"]
   push:
     branches: [main]
-    paths: ["docs/design/**"]
+    paths: ["docs/design/**", ".github/workflows/diagrams.yml"]
   workflow_dispatch:
 
 permissions:
