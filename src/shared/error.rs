@@ -47,3 +47,88 @@ impl IntoResponse for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::error::{DatabaseError, ErrorKind};
+    use std::borrow::Cow;
+
+    /// Stand-in for a Postgres error, so the mapping is testable without a DB.
+    #[derive(Debug)]
+    struct FakeDbError(ErrorKind);
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "fake database error")
+        }
+    }
+    impl std::error::Error for FakeDbError {}
+
+    impl DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "fake database error"
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            None
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> ErrorKind {
+            match self.0 {
+                ErrorKind::UniqueViolation => ErrorKind::UniqueViolation,
+                ErrorKind::CheckViolation => ErrorKind::CheckViolation,
+                ErrorKind::ForeignKeyViolation => ErrorKind::ForeignKeyViolation,
+                ErrorKind::NotNullViolation => ErrorKind::NotNullViolation,
+                _ => ErrorKind::Other,
+            }
+        }
+    }
+
+    fn status_for(kind: ErrorKind) -> StatusCode {
+        let err = AppError::Database(sqlx::Error::Database(Box::new(FakeDbError(kind))));
+        err.into_response().status()
+    }
+
+    #[test]
+    fn duplicate_row_is_409_conflict() {
+        // e.g. registering with a phone number that's already used (FR-1)
+        assert_eq!(status_for(ErrorKind::UniqueViolation), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn broken_database_rule_is_400_bad_request() {
+        assert_eq!(
+            status_for(ErrorKind::CheckViolation),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status_for(ErrorKind::ForeignKeyViolation),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status_for(ErrorKind::NotNullViolation),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn other_database_errors_stay_500() {
+        assert_eq!(
+            status_for(ErrorKind::Other),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let pool_closed = AppError::Database(sqlx::Error::PoolClosed);
+        assert_eq!(
+            pool_closed.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}

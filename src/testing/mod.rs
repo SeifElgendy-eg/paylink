@@ -309,4 +309,52 @@ mod tests {
     fn fake_fees_commission_is_forty_percent() {
         assert_eq!(FakeFees::default().agent_commission(dec!(2.50)), dec!(1.00));
     }
+
+    // The database keeps 2 decimals and rounds silently, so amounts must be
+    // rounded before they're stored, sent in an event or shown to a customer.
+    #[test]
+    fn fake_fees_commission_is_rounded_to_piasters() {
+        assert_eq!(FakeFees::default().agent_commission(dec!(1.53)), dec!(0.61));
+    }
+
+    // The fake wallet must refuse what the real database refuses, or other
+    // tracks' tests pass on bugs that fail in production.
+    #[test]
+    fn fake_wallet_rejects_zero_or_negative_amounts() {
+        let account = Uuid::new_v4();
+        let wallet = FakeWallet::with_balance(account, dec!(100));
+        assert!(
+            wallet
+                .update(account, "hold", dec!(-5), |_| Ok(()))
+                .is_err()
+        );
+        assert!(
+            wallet
+                .update(account, "credit", dec!(0), |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(wallet.balance_of(account).available, dec!(100));
+    }
+
+    #[test]
+    fn fake_wallet_cannot_capture_or_release_more_than_is_held() {
+        let account = Uuid::new_v4();
+        let wallet = FakeWallet::with_balance(account, dec!(100));
+        let capture = |b: &mut WalletBalance| {
+            b.held -= dec!(10);
+            Ok(())
+        };
+        // nothing held yet -> a capture (or a second capture) must fail
+        assert!(
+            wallet
+                .update(account, "capture", dec!(10), capture)
+                .is_err()
+        );
+        assert!(
+            wallet
+                .update(account, "release_hold", dec!(10), |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(wallet.balance_of(account).held, dec!(0));
+    }
 }
