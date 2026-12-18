@@ -115,17 +115,23 @@ impl SmsClient for HttpSmsClient {
 /// Customer text for a payment event; None for states nobody is told about.
 pub fn message_for(event: &PaymentEvent) -> Option<String> {
     let reference = &event.reference;
+    let total = event.total_amount;
     let text = match event.status {
-        PaymentStatus::Completed => format!("PayLink: payment {reference} completed."),
+        PaymentStatus::Completed => format!(
+            "PayLink: payment {reference} completed: bill {} EGP + fee {} EGP = {total} EGP.",
+            event.bill_amount, event.service_fee
+        ),
         PaymentStatus::Failed => format!(
-            "PayLink: payment {reference} failed: {}. The held money is back in your wallet.",
+            "PayLink: payment {reference} failed: {}. The held {total} EGP is back in your wallet.",
             event.reason.as_deref().unwrap_or("the biller refused it")
         ),
         PaymentStatus::Refunded => {
-            format!("PayLink: payment {reference} was refunded to your wallet.")
+            format!(
+                "PayLink: payment {reference} was refunded: {total} EGP is back in your wallet."
+            )
         }
         PaymentStatus::Unknown => format!(
-            "PayLink: payment {reference} is still processing. Your money stays held until the biller confirms."
+            "PayLink: payment {reference} is still processing. Your {total} EGP stays held until the biller confirms."
         ),
         PaymentStatus::Initiated
         | PaymentStatus::FundsHeld

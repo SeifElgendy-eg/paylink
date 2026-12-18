@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
+use crate::shared::money::Money;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaymentEvent {
@@ -17,6 +18,10 @@ pub struct PaymentEvent {
     pub status: PaymentStatus,
     /// Clear reason for failures/rejections (goes into the SMS).
     pub reason: Option<String>,
+    /// FR-22: the SMS / push shows these.
+    pub bill_amount: Money,
+    pub service_fee: Money,
+    pub total_amount: Money,
     pub occurred_at: DateTime<Utc>,
 }
 
