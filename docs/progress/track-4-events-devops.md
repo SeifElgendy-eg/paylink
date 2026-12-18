@@ -44,7 +44,7 @@ Only Person 4 edits this file.
 
 ### ElectroCo v2 change request
 - [x] v2 tests first: renamed fields, pounds → piasters, request signing
-- [ ] `electroco_v2` adapter; switch via `billers.adapter_key` only (adapter done; one factory line left for Track 3)
+- [x] `electroco_v2` adapter; switch via `billers.adapter_key` only (adapter done; one factory line left for Track 3)
 - [x] PR diff proving zero edits outside `biller_integration` + config
 
 ### Deploy & performance
