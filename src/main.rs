@@ -4,6 +4,7 @@ use paylink::notifications::{
 };
 use paylink::shared::clock::SystemClock;
 use paylink::shared::config::Config;
+use paylink::shared::events::{EventPublisher, InMemoryPublisher, RabbitMqPublisher};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -13,7 +14,14 @@ async fn main() {
         .init();
 
     let config = Config::from_env();
-    let state = AppState::new(&config).expect("invalid DATABASE_URL");
+    let amqp_url = std::env::var("AMQP_URL").ok();
+    let events: Arc<dyn EventPublisher> = match &amqp_url {
+        Some(url) => Arc::new(RabbitMqPublisher::new(url.clone())),
+        // shortcut: keeps every event in memory and nobody reads them; fine for
+        // plain `cargo run` in development, never deploy without AMQP_URL.
+        None => Arc::new(InMemoryPublisher::default()),
+    };
+    let state = AppState::new(&config, events).expect("invalid DATABASE_URL");
 
     // Bring the schema up to date before serving. If the database is
     // unreachable or a migration fails, exit: the deploy health check then
@@ -29,8 +37,8 @@ async fn main() {
 
     // Track 4: notification workers (RabbitMQ consumer + retry loop).
     // Without AMQP_URL (plain `cargo run`) the API still starts, just without them.
-    match std::env::var("AMQP_URL") {
-        Ok(url) => {
+    match amqp_url {
+        Some(url) => {
             let notifier = NotificationSubscriber::new(
                 state.db.clone(),
                 Arc::new(HttpSmsClient::from_env()),
@@ -38,7 +46,7 @@ async fn main() {
             );
             spawn_workers(Arc::new(notifier), url, NOTIFICATION_QUEUE, false);
         }
-        Err(_) => tracing::warn!("AMQP_URL not set: notification workers not started"),
+        None => tracing::warn!("AMQP_URL not set: notification workers not started"),
     }
 
     let app = build_router(state);
