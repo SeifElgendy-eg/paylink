@@ -110,6 +110,15 @@ async fn event_over_rabbitmq_creates_notifications(pool: sqlx::PgPool) {
     })
     .await
     .expect("notifications within 10 s");
-    assert!(rows >= 2, "SMS + push");
-    assert!(sms.attempts() >= 2);
+    assert!(rows >= 1);
+    // The event may have been published (and delivered) several times above;
+    // give in-flight copies a moment, then expect exactly one SMS + one push.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE payment_id = $1")
+        .bind(payment)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2, "SMS + push, no duplicates");
+    assert_eq!(sms.attempts(), 2);
 }

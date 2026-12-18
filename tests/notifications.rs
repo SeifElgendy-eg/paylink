@@ -195,3 +195,27 @@ async fn get_notifications_without_a_customer_is_401(pool: PgPool) {
         StatusCode::UNAUTHORIZED
     );
 }
+
+// A repeated PaymentEvent (RabbitMQ redelivery) must not notify twice.
+#[sqlx::test]
+async fn repeated_event_creates_no_duplicate_rows_or_sends(pool: PgPool) {
+    let customer = insert_customer(&pool, "01066666666").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    let payment = insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-N-DUP",
+        PaymentStatus::Completed,
+    )
+    .await;
+    let sms = FakeSms::default();
+    let notifier = subscriber(&pool, &sms, &FixedClock::at(start_time()));
+    let event = event(payment, customer, "PAY-N-DUP", PaymentStatus::Completed);
+
+    notifier.on_event(&event).await;
+    notifier.on_event(&event).await;
+
+    assert_eq!(rows(&pool).await.len(), 2, "one SMS + one push");
+    assert_eq!(sms.attempts(), 2, "each sent once");
+}
