@@ -28,9 +28,9 @@ Only Person 4 edits this file.
 
 ### Events — Observer (tests first)
 - [ ] `RabbitMqPublisher` (lapin) implementing `EventPublisher`; publish failure is logged, never returned
-- [ ] Notification subscriber: SMS + push on Completed and on Failed (FR-22)
-- [ ] Retry 3 times (`next_retry_at`, `FixedClock`), then UNDELIVERED (FR-23)
-- [ ] `GET /notifications`
+- [x] Notification subscriber: SMS + push on Completed and on Failed (FR-22)
+- [x] Retry 3 times (`next_retry_at`, `FixedClock`), then UNDELIVERED (FR-23)
+- [x] `GET /notifications`
 
 ### Reconciliation (tests first)
 - [ ] Parse a settlement file, match by payment reference (FR-26)
@@ -38,7 +38,7 @@ Only Person 4 edits this file.
 - [ ] `POST /reconciliation/run`, `GET /reconciliation/reports`, `PATCH /reconciliation/discrepancies/{id}/resolve`
 
 ### Hard cases (write the test FIRST)
-- [ ] **#5** SMS provider down → payment still Completed, 3 retries, then UNDELIVERED
+- [x] **#5** SMS provider down → payment still Completed, 3 retries, then UNDELIVERED
 - [ ] **#7** settlement file lists a payment PayLink marked Failed → discrepancy flagged
 - [ ] **#8** add a new biller → only `src/biller_integration/` + config change (test + git-diff evidence)
 
@@ -63,10 +63,14 @@ Only Person 4 edits this file.
 ---
 
 ## Blocked by / needs from others
+- Track 1: a logged-in-customer extractor. `GET /notifications` uses a temporary `X-Account-Id` header (marked `shortcut:` in `src/notifications/routes.rs`); swap it before `final`.
+- Group (shared `PaymentEvent`): add `bill_amount`, `service_fee`, `total_amount` so the SMS can show them (FR-22 story); today the text has the reference, status and reason.
+- Track 3: publish a `PaymentEvent` on Completed / Failed / Refunded / Unknown.
 - Track 3: in `BillerFactory::for_key`, add `"electroco_v2" => ElectroCoV2::from_env().map(|a| Arc::new(a) as Arc<dyn BillerAdapter>)`; Track 2 seed: ElectroCo `adapter_key` = `electroco_v2` to switch.
 - Track 3: review and tick their sign-off box in `docs/contracts/mock-billers.md`.
 
 ## Update log (newest first)
+- 2026-12-18 13:30 — Notifications: `NotificationSubscriber` (SMS + push on COMPLETED / FAILED / REFUNDED / UNKNOWN), 3 retries via `next_retry_at` + `FixedClock` then UNDELIVERED, `GET /notifications`, hard case #5 test (branch `track-4/notifications`) · next: reconciliation
 - 2026-12-18 12:45 — ElectroCo v2 adapter (`src/biller_integration/electroco_v2.rs`): meter_number→meterId etc., Decimal pounds→integer piasters (refuses fractions), HMAC-SHA256 signature, 10 s timeout; diff = biller_integration + Cargo deps only (branch `track-4/electroco-v2`) · next: notifications
 - 2026-12-18 12:00 — Compose: 4 mocks + rabbitmq:3-management (healthcheck); app depends_on them and gets ELECTROCO_URL / AQUACO_URL / TOPUPNET_URL / SMS_URL / AMQP_URL; CI and CD build mock images as `paylink-mock-<name>:local` (branch `track-4/compose-services`) · next: ElectroCo v2 adapter
 - 2026-12-18 11:30 — Mock billers: electroco (v1+v2, 9001), aquaco (SOAP, 9002), topupnet (202 + callback, 9003), sms (9004); each its own crate + Dockerfile, tests first; CI now runs the mocks' fmt/clippy/tests (branch `track-4/mock-billers`) · next: compose services
@@ -83,3 +87,5 @@ Only Person 4 edits this file.
 | 2026-12-18 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** mocks are separate crates.<br>**Task:** make sure CI runs their tests. | Added a CI step looping over `mock_billers/*/Cargo.toml` (fmt, clippy, test) with a shared `target/mocks` dir. | **Fixed:** root `cargo test` silently skips nested crates, so without this step the mock tests would never run in CI. Rejected making the root a Cargo workspace: the app Dockerfile only copies `src/`, so a workspace would break the image build. |
 | 2026-12-18 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** mocks exist; the app needs them plus RabbitMQ in the stack.<br>**Task:** Add the 4 mocks + `rabbitmq:3-management` (healthcheck) to `docker-compose.yml`, app `depends_on` them, pass `ELECTROCO_URL`, `AQUACO_URL`, `TOPUPNET_URL`, `SMS_URL`, `AMQP_URL`; leave the app's image / `APP_PORT` / `DATABASE_URL` lines alone. | Five new services, app env + depends_on; mock images tagged `paylink-mock-<name>:local` in compose, CI and CD. | **Fixed:** CD starts the stack with `--no-build` but never built mock images, so with the new `depends_on` every deploy would fail pulling them; added a "Build mock images" step to `cd.yml` and aligned CI's tag (`:ci` → `:local`). |
 | 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** ElectroCo v2 change request: renamed fields, amounts in piasters, signed requests; NFR-4 says only `src/biller_integration/` + config may change.<br>**Task:** `electroco_v2.rs` implementing `BillerAdapter`; unit-test mapping, piaster conversion (Decimal) and signature first. | Pure functions (`to_piasters`, `from_piasters`, `sign`, `pay_body`, `parse_result`, `parse_quote`) tested with openssl HMAC vectors, plus an in-process fake ElectroCo that checks the signature over HTTP; 10 s client timeout → `BillerError::Timeout`. | **Rejected:** reqwest's default features (native TLS needs OpenSSL headers the `rust:slim` image lacks, and billers are plain HTTP in compose) → `default-features = false`. **Rejected:** rounding a fraction of a piaster; `to_piasters` refuses it so the amount sent is exactly the one the customer approved. **Rejected:** a default `dev-secret` when `ELECTROCO_V2_SECRET` is missing; `from_env()` returns `None` so a misconfigured deploy can't sign with a known key. |
+| 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** FR-22/23 + hard case #5; Observer pattern on `PaymentEvent`.<br>**Task:** `NotificationSubscriber` implementing `EventSubscriber`: on COMPLETED / FAILED / REFUNDED / UNKNOWN write a notifications row and send SMS + push through an `SmsClient` trait (fake in tests); retry 3 times using `next_retry_at` and `FixedClock`, then UNDELIVERED; `GET /notifications`; hard case #5 test. | Subscriber inserts one row per channel and tries once; `retry_due()` picks due FAILED rows with `FOR UPDATE SKIP LOCKED`; `after_failure()` decides FAILED+1 min vs UNDELIVERED; errors are logged, never returned; `HttpSmsClient` for the real provider. | **Fixed:** the red test expected the SMS row before the PUSH row, but `ORDER BY channel` is alphabetical (PUSH < SMS); fixed the expected order in a separate `test:` commit, same assertions. |
+| 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Task:** `GET /notifications` for the logged-in customer. | No login exists yet (Track 1), so the handler reads the customer id from an `X-Account-Id` header. | **Accepted with a flag:** a `shortcut:` comment and a blocker line say this lets anyone read anyone's notifications; it must be replaced by Track 1's auth extractor before `final`. |
