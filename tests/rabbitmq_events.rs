@@ -103,6 +103,7 @@ async fn event_over_rabbitmq_creates_notifications(pool: sqlx::PgPool) {
         url.clone(),
         &format!("test.{}", Uuid::new_v4()),
         true,
+        FAST_RETRY,
     );
 
     let publisher = RabbitMqPublisher::new(url);
@@ -394,7 +395,7 @@ async fn notification_workers_run_8_consumers_on_one_queue(pool: sqlx::PgPool) {
         Arc::new(FakeSms::default()),
         Arc::new(FixedClock::at(start_time())),
     ));
-    spawn_workers(subscriber, url.clone(), &queue, true);
+    spawn_workers(subscriber, url.clone(), &queue, true, FAST_RETRY);
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while consumer_count(&url, &queue).await < 8 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -452,6 +453,7 @@ async fn parallel_consumers_never_double_send(pool: sqlx::PgPool) {
         url,
         &queue,
         true,
+        FAST_RETRY,
     );
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while sms.attempts() < 2 {

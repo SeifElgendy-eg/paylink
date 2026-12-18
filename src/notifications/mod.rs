@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
 use crate::shared::clock::Clock;
-use crate::shared::events::{EventSubscriber, PaymentEvent, RETRY_BASE, SubscriberError, consume};
+use crate::shared::events::{EventSubscriber, PaymentEvent, SubscriberError, consume};
 
 /// Retries after the first attempt, before a notification is UNDELIVERED (FR-23).
 pub const MAX_RETRIES: i16 = 3;
@@ -338,18 +338,20 @@ const CONSUMERS: usize = 8;
 
 /// Production wiring: `CONSUMERS` consumers move payment events from `queue`
 /// into `subscriber` (each reconnecting forever), plus its retry loop.
-/// `auto_delete` is for tests.
+/// `auto_delete` and a short `retry_base` are for tests; production passes
+/// `false` and `shared::events::RETRY_BASE`.
 pub fn spawn_workers(
     subscriber: Arc<NotificationSubscriber>,
     amqp_url: String,
     queue: &str,
     auto_delete: bool,
+    retry_base: std::time::Duration,
 ) {
     for _ in 0..CONSUMERS {
         let (amqp_url, queue, consumer) = (amqp_url.clone(), queue.to_owned(), subscriber.clone());
         tokio::spawn(async move {
             loop {
-                match consume(&amqp_url, &queue, auto_delete, RETRY_BASE, consumer.clone()).await {
+                match consume(&amqp_url, &queue, auto_delete, retry_base, consumer.clone()).await {
                     Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
                     Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
                 }

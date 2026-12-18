@@ -4,7 +4,7 @@ use paylink::notifications::{
 };
 use paylink::shared::clock::SystemClock;
 use paylink::shared::config::Config;
-use paylink::shared::events::{EventPublisher, InMemoryPublisher, RabbitMqPublisher};
+use paylink::shared::events::{EventPublisher, InMemoryPublisher, RETRY_BASE, RabbitMqPublisher};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -44,7 +44,13 @@ async fn main() {
                 Arc::new(HttpSmsClient::from_env()),
                 Arc::new(SystemClock),
             );
-            spawn_workers(Arc::new(notifier), url, NOTIFICATION_QUEUE, false);
+            spawn_workers(
+                Arc::new(notifier),
+                url,
+                NOTIFICATION_QUEUE,
+                false,
+                RETRY_BASE,
+            );
         }
         None => tracing::warn!("AMQP_URL not set: notification workers not started"),
     }
