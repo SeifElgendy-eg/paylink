@@ -1,19 +1,253 @@
 //! ElectroCo mock biller (REST/JSON). Serves v1 and v2 (change request) on one port.
 //! Contract: docs/contracts/mock-billers.md
 
-use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const CUSTOMER: &str = "Ahmed Ali";
+const AMOUNT_DUE: &str = "350.00";
+const AMOUNT_DUE_PIASTERS: i64 = 35000;
+const REFUSAL_CODE: &str = "E101";
+const REFUSAL_MESSAGE: &str = "Meter is blocked";
+
+type Reply = (StatusCode, Json<Value>);
+
+/// What the mock remembers about a pay call, for the status query.
+#[derive(Clone)]
+struct Payment {
+    biller_ref: String,
+    refused: bool,
+}
 
 #[derive(Clone)]
-pub struct AppState {}
+pub struct AppState {
+    secret: String,
+    payments: Arc<Mutex<HashMap<String, Payment>>>,
+    counter: Arc<AtomicU64>,
+}
 
 impl AppState {
-    pub fn new(_secret: impl Into<String>) -> Self {
-        Self {}
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self {
+            secret: secret.into(),
+            payments: Arc::default(),
+            counter: Arc::default(),
+        }
+    }
+
+    fn pay(&self, reference: &str, prefix: &str, refused: bool) -> Payment {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let payment = Payment {
+            biller_ref: format!("{prefix}-{n:08x}"),
+            refused,
+        };
+        self.payments
+            .lock()
+            .unwrap()
+            .insert(reference.to_owned(), payment.clone());
+        payment
+    }
+
+    fn find(&self, reference: &str) -> Option<Payment> {
+        self.payments.lock().unwrap().get(reference).cloned()
+    }
+
+    fn signed(&self, headers: &HeaderMap, body: &[u8]) -> bool {
+        let Some(sig) = headers
+            .get("x-electroco-signature")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| hex::decode(v).ok())
+        else {
+            return false;
+        };
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.secret.as_bytes()).expect("any key");
+        mac.update(body);
+        mac.verify_slice(&sig).is_ok()
     }
 }
 
-pub fn app(_state: AppState) -> Router {
+/// `?delay_ms=` and `?force_fail=true`, on every endpoint.
+#[derive(Deserialize)]
+struct Faults {
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    force_fail: bool,
+}
+
+impl Faults {
+    async fn wait(&self) {
+        if let Some(ms) = self.delay_ms {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+}
+
+fn reply(status: StatusCode, body: Value) -> Reply {
+    (status, Json(body))
+}
+
+pub fn app(state: AppState) -> Router {
     Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/v1/inquiry", post(v1_inquiry))
+        .route("/v1/pay", post(v1_pay))
+        .route("/v1/payments/{reference}", get(v1_status))
+        .route("/v2/inquiry", post(v2_inquiry))
+        .route("/v2/pay", post(v2_pay))
+        .route("/v2/payments/{reference}", get(v2_status))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------- v1
+
+async fn v1_inquiry(Query(f): Query<Faults>, Json(body): Json<Value>) -> Reply {
+    f.wait().await;
+    if f.force_fail {
+        return reply(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error_code": "E100", "message": "Meter not found"}),
+        );
+    }
+    reply(
+        StatusCode::OK,
+        json!({"meter_number": body["meter_number"], "customer_name": CUSTOMER, "amount_due": AMOUNT_DUE}),
+    )
+}
+
+async fn v1_pay(
+    State(state): State<AppState>,
+    Query(f): Query<Faults>,
+    Json(body): Json<Value>,
+) -> Reply {
+    f.wait().await;
+    let reference = body["reference"].as_str().unwrap_or_default();
+    let payment = state.pay(reference, "EC", f.force_fail);
+    if payment.refused {
+        return reply(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"status": "REFUSED", "reference": reference, "error_code": REFUSAL_CODE, "message": REFUSAL_MESSAGE}),
+        );
+    }
+    reply(
+        StatusCode::OK,
+        json!({"status": "PAID", "reference": reference, "electroco_ref": payment.biller_ref}),
+    )
+}
+
+async fn v1_status(
+    State(state): State<AppState>,
+    Query(f): Query<Faults>,
+    Path(reference): Path<String>,
+) -> Reply {
+    f.wait().await;
+    match state.find(&reference) {
+        None => reply(
+            StatusCode::NOT_FOUND,
+            json!({"reference": reference, "status": "NOT_FOUND"}),
+        ),
+        Some(p) if p.refused => reply(
+            StatusCode::OK,
+            json!({"reference": reference, "status": "REFUSED", "electroco_ref": p.biller_ref, "error_code": REFUSAL_CODE}),
+        ),
+        Some(p) => reply(
+            StatusCode::OK,
+            json!({"reference": reference, "status": "PAID", "electroco_ref": p.biller_ref}),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------- v2
+
+fn bad_signature() -> Reply {
+    reply(
+        StatusCode::UNAUTHORIZED,
+        json!({"errorCode": "E401", "errorMessage": "Bad signature"}),
+    )
+}
+
+async fn v2_inquiry(
+    State(state): State<AppState>,
+    Query(f): Query<Faults>,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> Reply {
+    f.wait().await;
+    if !state.signed(&headers, &raw) {
+        return bad_signature();
+    }
+    if f.force_fail {
+        return reply(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"errorCode": "E100", "errorMessage": "Meter not found"}),
+        );
+    }
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    reply(
+        StatusCode::OK,
+        json!({"meterId": body["meterId"], "customerName": CUSTOMER, "amountDuePiasters": AMOUNT_DUE_PIASTERS}),
+    )
+}
+
+async fn v2_pay(
+    State(state): State<AppState>,
+    Query(f): Query<Faults>,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> Reply {
+    f.wait().await;
+    if !state.signed(&headers, &raw) {
+        return bad_signature();
+    }
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let reference = body["paymentRef"].as_str().unwrap_or_default();
+    let payment = state.pay(reference, "EC2", f.force_fail);
+    if payment.refused {
+        return reply(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"result": "REFUSED", "paymentRef": reference, "errorCode": REFUSAL_CODE, "errorMessage": REFUSAL_MESSAGE}),
+        );
+    }
+    reply(
+        StatusCode::OK,
+        json!({"result": "PAID", "paymentRef": reference, "transactionId": payment.biller_ref}),
+    )
+}
+
+async fn v2_status(
+    State(state): State<AppState>,
+    Query(f): Query<Faults>,
+    Path(reference): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    f.wait().await;
+    if !state.signed(&headers, b"") {
+        return bad_signature();
+    }
+    match state.find(&reference) {
+        None => reply(
+            StatusCode::NOT_FOUND,
+            json!({"paymentRef": reference, "result": "NOT_FOUND"}),
+        ),
+        Some(p) if p.refused => reply(
+            StatusCode::OK,
+            json!({"paymentRef": reference, "result": "REFUSED", "transactionId": p.biller_ref, "errorCode": REFUSAL_CODE}),
+        ),
+        Some(p) => reply(
+            StatusCode::OK,
+            json!({"paymentRef": reference, "result": "PAID", "transactionId": p.biller_ref}),
+        ),
+    }
 }
 
 #[tokio::main]
