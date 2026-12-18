@@ -63,8 +63,8 @@ impl FraudRuleChain {
     }
 
     /// Run rules in order; stop at the first rejection.
-    pub fn run(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
-        todo!("Track 2: TDD this")
+    pub fn run(&self, ctx: &FraudContext) -> Result<(), Rejection> {
+        self.rules.iter().try_for_each(|rule| rule.check(ctx))
     }
 }
 
@@ -104,28 +104,76 @@ pub struct DailyLimitRule {
     pub verified: Money,
 }
 
+fn reject(rule: &str, reason: String) -> Rejection {
+    Rejection {
+        rule: rule.to_string(),
+        reason,
+        block_until: None,
+    }
+}
+
 impl FraudRule for BlockedAccountRule {
-    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
-        todo!()
+    fn check(&self, ctx: &FraudContext) -> Result<(), Rejection> {
+        let still_blocked = match ctx.blocked_until {
+            Some(until) => until > ctx.now,
+            None => true,
+        };
+        if ctx.is_blocked && still_blocked {
+            return Err(reject(
+                "BLOCKED_ACCOUNT",
+                "this account is blocked; contact support".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
 impl FraudRule for VelocityRule {
-    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
-        let _ = Duration::zero();
-        todo!()
+    fn check(&self, ctx: &FraudContext) -> Result<(), Rejection> {
+        if ctx.payments_in_window >= self.max_count {
+            return Err(Rejection {
+                block_until: Some(ctx.now + Duration::minutes(self.block_minutes)),
+                ..reject(
+                    "VELOCITY",
+                    format!(
+                        "too many payments in a short time; try again in {} minutes",
+                        self.block_minutes
+                    ),
+                )
+            });
+        }
+        Ok(())
     }
 }
 
 impl FraudRule for SinglePaymentLimitRule {
-    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
-        todo!()
+    fn check(&self, ctx: &FraudContext) -> Result<(), Rejection> {
+        if ctx.amount < self.min || ctx.amount > self.max {
+            return Err(reject(
+                "SINGLE_PAYMENT_LIMIT",
+                format!(
+                    "a payment must be between {} and {} EGP",
+                    self.min, self.max
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
 impl FraudRule for DailyLimitRule {
-    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
-        todo!()
+    fn check(&self, ctx: &FraudContext) -> Result<(), Rejection> {
+        let limit = match ctx.verification_level {
+            VerificationLevel::Verified => self.verified,
+            _ => self.basic,
+        };
+        if ctx.paid_today + ctx.amount > limit {
+            return Err(reject(
+                "DAILY_LIMIT",
+                format!("this payment would pass your daily limit of {limit} EGP"),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -157,15 +205,53 @@ pub struct FraudRuleConfig {
 impl FraudRuleChain {
     /// Build the chain from stored rows: enabled ones only, in `chain_order`.
     /// A row missing a value its rule needs is a configuration error.
-    pub fn from_configs(_configs: Vec<FraudRuleConfig>) -> AppResult<Self> {
-        let _ = AppError::Unauthorized;
-        todo!()
+    pub fn from_configs(mut configs: Vec<FraudRuleConfig>) -> AppResult<Self> {
+        configs.retain(|c| c.is_enabled);
+        configs.sort_by_key(|c| c.chain_order);
+        let rules = configs
+            .iter()
+            .map(FraudRuleConfig::to_rule)
+            .collect::<AppResult<Vec<_>>>()?;
+        Ok(Self::new(rules))
     }
 
     /// Read `fraud_rules` now, so an admin's change applies to the next
     /// payment without a restart (FR-24).
-    pub async fn load(_db: &PgPool) -> AppResult<Self> {
-        todo!()
+    pub async fn load(db: &PgPool) -> AppResult<Self> {
+        let configs: Vec<FraudRuleConfig> = sqlx::query_as(
+            "SELECT rule_type, chain_order, is_enabled, min_amount, max_amount,
+                    basic_daily_limit, verified_daily_limit, max_count, window_seconds,
+                    block_minutes
+             FROM fraud_rules",
+        )
+        .fetch_all(db)
+        .await?;
+        Self::from_configs(configs)
+    }
+}
+
+impl FraudRuleConfig {
+    fn to_rule(&self) -> AppResult<Box<dyn FraudRule>> {
+        fn need<T>(value: Option<T>, rule: FraudRuleType, column: &str) -> AppResult<T> {
+            value.ok_or_else(|| AppError::Internal(format!("{rule:?} fraud rule has no {column}")))
+        }
+        let t = self.rule_type;
+        Ok(match t {
+            FraudRuleType::BlockedAccount => Box::new(BlockedAccountRule),
+            FraudRuleType::Velocity => Box::new(VelocityRule {
+                max_count: u32::try_from(need(self.max_count, t, "max_count")?)
+                    .map_err(|_| AppError::Internal("negative max_count".into()))?,
+                block_minutes: need(self.block_minutes, t, "block_minutes")?.into(),
+            }),
+            FraudRuleType::SinglePaymentLimit => Box::new(SinglePaymentLimitRule {
+                min: need(self.min_amount, t, "min_amount")?,
+                max: need(self.max_amount, t, "max_amount")?,
+            }),
+            FraudRuleType::DailyLimit => Box::new(DailyLimitRule {
+                basic: need(self.basic_daily_limit, t, "basic_daily_limit")?,
+                verified: need(self.verified_daily_limit, t, "verified_daily_limit")?,
+            }),
+        })
     }
 }
 

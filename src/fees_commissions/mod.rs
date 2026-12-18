@@ -73,25 +73,29 @@ pub struct PromotionFee;
 
 impl FeeCalculator for FixedFee {
     fn calculate(&self, _bill_amount: Money) -> Money {
-        todo!()
+        self.fee
     }
 }
 
 impl FeeCalculator for PercentageFee {
-    fn calculate(&self, _bill_amount: Money) -> Money {
-        todo!()
+    fn calculate(&self, bill_amount: Money) -> Money {
+        round_egp(bill_amount * self.rate).max(self.min_fee)
     }
 }
 
 impl FeeCalculator for TieredFee {
-    fn calculate(&self, _bill_amount: Money) -> Money {
-        todo!()
+    fn calculate(&self, bill_amount: Money) -> Money {
+        if bill_amount <= self.threshold {
+            self.below
+        } else {
+            self.above
+        }
     }
 }
 
 impl FeeCalculator for PromotionFee {
     fn calculate(&self, _bill_amount: Money) -> Money {
-        todo!()
+        dec!(0.00)
     }
 }
 
@@ -120,7 +124,25 @@ impl FeeRule {
     /// Strategy picked from the stored rule. A rule missing a value its type
     /// needs is a configuration error, not a zero fee.
     pub fn to_calculator(&self) -> AppResult<Box<dyn FeeCalculator>> {
-        todo!()
+        let need = |value: Option<Money>, column: &str| {
+            value.ok_or_else(|| {
+                AppError::Internal(format!("{:?} fee rule has no {column}", self.fee_type))
+            })
+        };
+        Ok(match self.fee_type {
+            FeeType::Fixed => Box::new(FixedFee {
+                fee: need(self.fixed_amount, "fixed_amount")?,
+            }),
+            FeeType::Percentage => Box::new(PercentageFee {
+                rate: need(self.percentage_rate, "percentage_rate")?,
+                min_fee: need(self.min_fee, "min_fee")?,
+            }),
+            FeeType::Tiered => Box::new(TieredFee {
+                threshold: need(self.tier_threshold, "tier_threshold")?,
+                below: need(self.fixed_amount, "fixed_amount")?,
+                above: need(self.tier_above_fee, "tier_above_fee")?,
+            }),
+        })
     }
 }
 
@@ -140,17 +162,58 @@ impl DbFeeService {
 impl FeeService for DbFeeService {
     async fn quote(
         &self,
-        _db: &PgPool,
-        _service_id: Uuid,
-        _bill_amount: Money,
+        db: &PgPool,
+        service_id: Uuid,
+        bill_amount: Money,
     ) -> AppResult<FeeQuote> {
-        let _ = (&self.clock, AppError::Unauthorized, round_egp(dec!(0)));
-        todo!()
+        let row: Option<ServiceFeeRow> = sqlx::query_as(
+            "SELECT s.min_amount, s.max_amount, f.fee_type, f.fixed_amount, f.percentage_rate,
+                    f.min_fee, f.tier_threshold, f.tier_above_fee,
+                    EXISTS (SELECT 1 FROM promotions p
+                            WHERE p.biller_id = s.biller_id
+                              AND p.start_date <= $2 AND $2 < p.end_date) AS promotion_active
+             FROM biller_services s
+             JOIN fee_rules f ON f.biller_service_id = s.id
+             WHERE s.id = $1",
+        )
+        .bind(service_id)
+        .bind(self.clock.now())
+        .fetch_optional(db)
+        .await?;
+        let row = row.ok_or_else(|| AppError::NotFound("biller service".into()))?;
+
+        if bill_amount < row.min_amount || bill_amount > row.max_amount {
+            return Err(AppError::BadRequest(format!(
+                "bill amount must be between {} and {} EGP",
+                row.min_amount, row.max_amount
+            )));
+        }
+        let calculator: Box<dyn FeeCalculator> = if row.promotion_active {
+            Box::new(PromotionFee)
+        } else {
+            row.rule.to_calculator()?
+        };
+        let bill_amount = round_egp(bill_amount);
+        let service_fee = round_egp(calculator.calculate(bill_amount));
+        Ok(FeeQuote {
+            bill_amount,
+            service_fee,
+            total_amount: bill_amount + service_fee,
+        })
     }
 
-    fn agent_commission(&self, _service_fee: Money) -> Money {
-        todo!()
+    fn agent_commission(&self, service_fee: Money) -> Money {
+        round_egp(service_fee * AGENT_COMMISSION_RATE)
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct ServiceFeeRow {
+    min_amount: Money,
+    max_amount: Money,
+    #[sqlx(flatten)]
+    rule: FeeRule,
+    promotion_active: bool,
 }
 
 #[cfg(test)]
