@@ -528,3 +528,119 @@ async fn publisher_declares_the_subscriber_queue_before_sending() {
         .unwrap();
     assert_eq!(waiting.expect("event kept in the declared queue"), 1);
 }
+
+/// A proxy whose open connections can be frozen: the sockets stay open but no
+/// more bytes pass, like a broker that hangs. New connections still work.
+#[derive(Default)]
+struct Freezer {
+    opened: std::sync::atomic::AtomicUsize,
+    frozen_below: std::sync::atomic::AtomicUsize,
+}
+
+async fn freezing_proxy(
+    listener: tokio::net::TcpListener,
+    upstream: String,
+    freezer: Arc<Freezer>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    while let Ok((inbound, _)) = listener.accept().await {
+        let id = freezer.opened.fetch_add(1, SeqCst);
+        let Ok(outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+            continue;
+        };
+        let (from_client, to_client) = inbound.into_split();
+        let (from_broker, to_broker) = outbound.into_split();
+        tokio::spawn(pipe(from_client, to_broker, id, freezer.clone()));
+        tokio::spawn(pipe(from_broker, to_client, id, freezer.clone()));
+    }
+}
+
+async fn pipe(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    id: usize,
+    freezer: Arc<Freezer>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0; 16 * 1024];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if id
+            < freezer
+                .frozen_below
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await; // hold the socket, pass nothing
+        }
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn arrives(recorder: &Recorder, payment_id: Uuid, within: Duration) -> bool {
+    tokio::time::timeout(within, async {
+        while !recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.payment_id == payment_id)
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+// The broker stops answering on an open connection: the sender gives up on
+// the confirm after a timeout, reconnects and resends, instead of hanging.
+#[tokio::test]
+async fn stalled_broker_does_not_hang_the_publisher() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let real = reqwest::Url::parse(&url).unwrap();
+    let upstream = format!(
+        "{}:{}",
+        real.host_str().unwrap(),
+        real.port().unwrap_or(5672)
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut via = real.clone();
+    via.set_host(Some("127.0.0.1")).unwrap();
+    via.set_port(Some(listener.local_addr().unwrap().port()))
+        .unwrap();
+    let freezer = Arc::new(Freezer::default());
+    tokio::spawn(freezing_proxy(listener, upstream, freezer.clone()));
+
+    let recorder = Arc::new(Recorder::default());
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    let (consumer_url, subscriber) = (url.clone(), recorder.clone());
+    tokio::spawn(async move { consume(&consumer_url, &queue, true, FAST_RETRY, subscriber).await });
+
+    let publisher = RabbitMqPublisher::with_queues(via.to_string(), vec![]);
+    let first = sample_event(Uuid::new_v4());
+    publisher.publish(first.clone()).await;
+    assert!(
+        arrives(&recorder, first.payment_id, Duration::from_secs(10)).await,
+        "connected"
+    );
+
+    use std::sync::atomic::Ordering::SeqCst;
+    freezer
+        .frozen_below
+        .store(freezer.opened.load(SeqCst), SeqCst); // the broker hangs
+    let second = sample_event(Uuid::new_v4());
+    publisher.publish(second.clone()).await;
+    assert!(
+        arrives(&recorder, second.payment_id, Duration::from_secs(15)).await,
+        "resent on a new connection after the confirm timed out"
+    );
+}
