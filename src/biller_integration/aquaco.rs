@@ -2,16 +2,23 @@
 //! Contract: docs/contracts/mock-billers.md § "AquaCo".
 
 use async_trait::async_trait;
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
+use std::str::FromStr;
 use std::time::Duration;
 
-use super::{BillQuote, BillerAdapter, BillerError, BillerResult, PaymentRequest};
+use super::{BillQuote, BillerAdapter, BillerError, BillerOutcome, BillerResult, PaymentRequest};
+use crate::shared::money::Money;
 
 const BILLER_TIMEOUT: Duration = Duration::from_secs(10);
+const SOAP_NS: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+const AQ_NS: &str = "http://aquaco.example/billing";
 
 pub struct AquaCo {
-    _base_url: String,
-    _http: reqwest::Client,
+    base_url: String,
+    http: reqwest::Client,
 }
 
 impl AquaCo {
@@ -21,8 +28,8 @@ impl AquaCo {
 
     pub fn with_timeout(base_url: impl Into<String>, timeout: Duration) -> Self {
         Self {
-            _base_url: base_url.into(),
-            _http: reqwest::Client::builder()
+            base_url: base_url.into(),
+            http: reqwest::Client::builder()
                 .timeout(timeout)
                 .build()
                 .expect("HTTP client"),
@@ -34,52 +41,205 @@ impl AquaCo {
             std::env::var("AQUACO_URL").unwrap_or_else(|_| "http://localhost:9002".into());
         Self::new(base_url)
     }
+
+    async fn soap(&self, action: &str, envelope: String) -> Result<(u16, String), BillerError> {
+        let response = self
+            .http
+            .post(format!("{}/soap", self.base_url))
+            .header(CONTENT_TYPE, "text/xml")
+            .header("SOAPAction", action)
+            .body(envelope)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let body = response.text().await.map_err(transport_error)?;
+        Ok((status, body))
+    }
 }
 
-pub fn inquiry_envelope(_fields: &Value) -> Result<String, BillerError> {
-    todo!("Track 3: TDD this")
+fn transport_error(e: reqwest::Error) -> BillerError {
+    if e.is_timeout() {
+        BillerError::Timeout
+    } else {
+        BillerError::Unreachable(e.to_string())
+    }
 }
 
-pub fn pay_envelope(_request: &PaymentRequest) -> Result<String, BillerError> {
-    todo!("Track 3: TDD this")
+fn unexpected(http_status: u16, body: &str) -> BillerError {
+    if http_status >= 500 {
+        BillerError::Unreachable(format!("AquaCo answered HTTP {http_status}"))
+    } else {
+        BillerError::BadResponse(format!("AquaCo HTTP {http_status}: {body}"))
+    }
 }
 
-pub fn status_envelope(_payment_reference: &str) -> String {
-    todo!("Track 3: TDD this")
+fn account_number(fields: &Value) -> Result<&str, BillerError> {
+    fields["account_number"]
+        .as_str()
+        .ok_or_else(|| BillerError::BadResponse("account_number is missing or not text".into()))
 }
 
-pub fn parse_inquiry(_http_status: u16, _xml: &str) -> Result<BillQuote, BillerError> {
-    todo!("Track 3: TDD this")
+fn wrap_envelope(body_xml: &str) -> String {
+    format!(
+        r#"<soap:Envelope xmlns:soap="{SOAP_NS}" xmlns:aq="{AQ_NS}"><soap:Body>{body_xml}</soap:Body></soap:Envelope>"#
+    )
+}
+
+pub fn inquiry_envelope(fields: &Value) -> Result<String, BillerError> {
+    let account = account_number(fields)?;
+    Ok(wrap_envelope(&format!(
+        "<aq:InquiryRequest><aq:AccountNumber>{account}</aq:AccountNumber></aq:InquiryRequest>"
+    )))
+}
+
+pub fn pay_envelope(request: &PaymentRequest) -> Result<String, BillerError> {
+    let account = account_number(&request.fields)?;
+    Ok(wrap_envelope(&format!(
+        "<aq:PayRequest><aq:Reference>{}</aq:Reference><aq:AccountNumber>{account}</aq:AccountNumber><aq:Amount>{}</aq:Amount></aq:PayRequest>",
+        request.reference, request.bill_amount
+    )))
+}
+
+pub fn status_envelope(payment_reference: &str) -> String {
+    wrap_envelope(&format!(
+        "<aq:StatusRequest><aq:Reference>{payment_reference}</aq:Reference></aq:StatusRequest>"
+    ))
+}
+
+/// Extracts the text inside the first matching XML tag (e.g. `"aq:Status"`).
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut inside = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.name().as_ref() == tag => inside = true,
+            Ok(Event::Text(e)) if inside => {
+                let text: &str = e.as_ref();
+                return Some(text.trim().to_owned());
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == tag => inside = false,
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+fn has_tag(xml: &str, tag: &str) -> bool {
+    let mut reader = Reader::from_str(xml);
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.name().as_ref() == tag => return true,
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
+pub fn parse_inquiry(http_status: u16, xml: &str) -> Result<BillQuote, BillerError> {
+    if has_tag(xml, "soap:Fault") {
+        let code = xml_tag(xml, "aq:ErrorCode").unwrap_or_default();
+        let msg = xml_tag(xml, "faultstring").unwrap_or_default();
+        return Err(BillerError::BadResponse(format!("{code} {msg}")));
+    }
+    if http_status == 200
+        && let Some(amount_str) = xml_tag(xml, "aq:AmountDue")
+    {
+        let bill_amount = Money::from_str(&amount_str)
+            .map_err(|_| BillerError::BadResponse(format!("invalid AmountDue: {amount_str}")))?;
+        return Ok(BillQuote {
+            bill_amount,
+            customer_name: xml_tag(xml, "aq:CustomerName"),
+        });
+    }
+    Err(unexpected(http_status, xml))
 }
 
 pub fn parse_pay(
-    _payment_reference: &str,
-    _http_status: u16,
-    _xml: &str,
+    payment_reference: &str,
+    http_status: u16,
+    xml: &str,
 ) -> Result<BillerResult, BillerError> {
-    todo!("Track 3: TDD this")
+    if has_tag(xml, "soap:Fault") {
+        return Ok(BillerResult {
+            payment_reference: payment_reference.to_owned(),
+            biller_reference: None,
+            outcome: BillerOutcome::Refused,
+            response_code: xml_tag(xml, "aq:ErrorCode"),
+            message: xml_tag(xml, "faultstring"),
+        });
+    }
+    if http_status == 200 && xml_tag(xml, "aq:Status").as_deref() == Some("PAID") {
+        return Ok(BillerResult {
+            payment_reference: payment_reference.to_owned(),
+            biller_reference: xml_tag(xml, "aq:ConfirmationNumber"),
+            outcome: BillerOutcome::Success,
+            response_code: None,
+            message: None,
+        });
+    }
+    Err(unexpected(http_status, xml))
 }
 
 pub fn parse_status(
-    _payment_reference: &str,
-    _http_status: u16,
-    _xml: &str,
+    payment_reference: &str,
+    http_status: u16,
+    xml: &str,
 ) -> Result<BillerResult, BillerError> {
-    todo!("Track 3: TDD this")
+    if http_status == 200 {
+        match xml_tag(xml, "aq:Status").as_deref() {
+            Some("PAID") => {
+                return Ok(BillerResult {
+                    payment_reference: payment_reference.to_owned(),
+                    biller_reference: xml_tag(xml, "aq:ConfirmationNumber"),
+                    outcome: BillerOutcome::Success,
+                    response_code: None,
+                    message: None,
+                });
+            }
+            Some("FAILED") => {
+                return Ok(BillerResult {
+                    payment_reference: payment_reference.to_owned(),
+                    biller_reference: None,
+                    outcome: BillerOutcome::Refused,
+                    response_code: xml_tag(xml, "aq:ErrorCode"),
+                    message: None,
+                });
+            }
+            Some("NOT_FOUND") => {
+                return Ok(BillerResult {
+                    payment_reference: payment_reference.to_owned(),
+                    biller_reference: None,
+                    outcome: BillerOutcome::Refused,
+                    response_code: Some("NOT_FOUND".into()),
+                    message: Some("AquaCo has no such payment".into()),
+                });
+            }
+            _ => {}
+        }
+    }
+    Err(unexpected(http_status, xml))
 }
 
 #[async_trait]
 impl BillerAdapter for AquaCo {
-    async fn inquire(&self, _fields: &Value) -> Result<BillQuote, BillerError> {
-        todo!("Track 3: TDD this")
+    async fn inquire(&self, fields: &Value) -> Result<BillQuote, BillerError> {
+        let (status, xml) = self.soap("Inquiry", inquiry_envelope(fields)?).await?;
+        parse_inquiry(status, &xml)
     }
 
-    async fn pay(&self, _request: &PaymentRequest) -> Result<BillerResult, BillerError> {
-        todo!("Track 3: TDD this")
+    async fn pay(&self, request: &PaymentRequest) -> Result<BillerResult, BillerError> {
+        let (status, xml) = self.soap("Pay", pay_envelope(request)?).await?;
+        parse_pay(&request.reference, status, &xml)
     }
 
-    async fn query_status(&self, _payment_reference: &str) -> Result<BillerResult, BillerError> {
-        todo!("Track 3: TDD this")
+    async fn query_status(&self, payment_reference: &str) -> Result<BillerResult, BillerError> {
+        let (status, xml) = self
+            .soap("Status", status_envelope(payment_reference))
+            .await?;
+        parse_status(payment_reference, status, &xml)
     }
 }
 
@@ -102,7 +262,9 @@ mod tests {
     fn envelopes_use_exact_soap_and_aq_prefixes() {
         let inq = inquiry_envelope(&json!({"account_number": "W-1001"})).unwrap();
         assert!(inq.contains("<soap:Envelope"));
-        assert!(inq.contains("<aq:InquiryRequest><aq:AccountNumber>W-1001</aq:AccountNumber></aq:InquiryRequest>"));
+        assert!(inq.contains(
+            "<aq:InquiryRequest><aq:AccountNumber>W-1001</aq:AccountNumber></aq:InquiryRequest>"
+        ));
 
         let pay = pay_envelope(&sample_request()).unwrap();
         assert!(pay.contains("<aq:PayRequest>"));
@@ -111,7 +273,9 @@ mod tests {
         assert!(pay.contains("<aq:Amount>120.00</aq:Amount>"));
 
         let status = status_envelope("PAY-20261218-0002");
-        assert!(status.contains("<aq:StatusRequest><aq:Reference>PAY-20261218-0002</aq:Reference></aq:StatusRequest>"));
+        assert!(status.contains(
+            "<aq:StatusRequest><aq:Reference>PAY-20261218-0002</aq:Reference></aq:StatusRequest>"
+        ));
     }
 
     #[test]
