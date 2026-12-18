@@ -46,6 +46,11 @@ pub trait FeeService: Send + Sync {
 /// FR-17: the agent who processed a payment earns 40% of its service fee.
 pub const AGENT_COMMISSION_RATE: Money = dec!(0.40);
 
+/// Skip zero-value commissions because ledger entries require `amount > 0`.
+pub fn should_record_commission_ledger_entry(commission: Money) -> bool {
+    commission > dec!(0.00)
+}
+
 /// Electricity, water: one flat fee.
 #[derive(Debug, Clone)]
 pub struct FixedFee {
