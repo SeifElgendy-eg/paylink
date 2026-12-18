@@ -78,7 +78,7 @@ pub(crate) async fn reports(
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
-struct ResolveRequest {
+pub(crate) struct ResolveRequest {
     reason: String,
 }
 
