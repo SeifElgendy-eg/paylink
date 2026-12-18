@@ -45,6 +45,7 @@ impl AppState {
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     health,
+    crate::biller_catalog::routes::get_billers,
     crate::notifications::routes::list,
     crate::reconciliation::routes::run,
     crate::reconciliation::routes::reports,

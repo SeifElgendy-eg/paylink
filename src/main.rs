@@ -35,6 +35,13 @@ async fn main() {
         .await
         .expect("database migrations failed");
 
+    // Track 2: demo billers, services and fees (docker-compose sets this).
+    if std::env::var("SEED_DEMO_DATA").is_ok_and(|v| v == "true") {
+        paylink::biller_catalog::seed_demo(&state.db)
+            .await
+            .expect("demo catalog seed failed");
+    }
+
     // Track 4: notification workers (RabbitMQ consumer + retry loop).
     // Without AMQP_URL (plain `cargo run`) the API still starts, just without them.
     match amqp_url {

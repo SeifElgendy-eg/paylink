@@ -24,6 +24,7 @@ services:
       APP_PORT: ${APP_PORT}
       DATABASE_URL: ${APP_DATABASE_URL:-postgres://paylink:paylink@postgres:5432/paylink}
       RUST_LOG: ${RUST_LOG:-info}
+      SEED_DEMO_DATA: "true"
       ELECTROCO_URL: http://electroco-mock:9001
       ELECTROCO_V2_SECRET: ${ELECTROCO_V2_SECRET:-dev-secret}
       AQUACO_URL: http://aquaco-mock:9002
