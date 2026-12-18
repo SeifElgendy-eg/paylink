@@ -64,6 +64,16 @@ jobs:
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
 
+      # The app depends_on the mocks; compose runs with --no-build, so build
+      # their images (same tags as docker-compose.yml) first.
+      - name: Build mock images
+        run: |
+          shopt -s nullglob
+          for dockerfile in mock_billers/*/Dockerfile; do
+            name=$(basename "$(dirname "$dockerfile")")
+            docker build -t "paylink-mock-$name:local" "$(dirname "$dockerfile")"
+          done
+
       - name: Start database
         run: docker compose up -d --no-build --wait postgres
 

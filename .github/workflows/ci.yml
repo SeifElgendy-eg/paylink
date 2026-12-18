@@ -172,7 +172,7 @@ jobs:
           for dockerfile in mock_billers/*/Dockerfile; do
             name=$(basename "$(dirname "$dockerfile")")
             echo "building mock: $name"
-            docker build -t "paylink-mock-$name:ci" "$(dirname "$dockerfile")"
+            docker build -t "paylink-mock-$name:local" "$(dirname "$dockerfile")"
           done
 
       - name: Start stack
