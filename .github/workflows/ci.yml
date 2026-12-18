@@ -81,8 +81,19 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
+      # Events tests (tests/rabbitmq_events.rs) run against a real broker.
+      rabbitmq:
+        image: rabbitmq:3-management
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
     env:
       DATABASE_URL: postgres://paylink:paylink@localhost:5432/paylink
+      AMQP_URL: amqp://guest:guest@localhost:5672/%2f
     steps:
       - uses: actions/checkout@v4
 

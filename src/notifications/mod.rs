@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
 use crate::shared::clock::Clock;
-use crate::shared::events::{EventSubscriber, PaymentEvent};
+use crate::shared::events::{EventSubscriber, PaymentEvent, consume};
 
 /// Retries after the first attempt, before a notification is UNDELIVERED (FR-23).
 pub const MAX_RETRIES: i16 = 3;
@@ -257,6 +257,34 @@ impl EventSubscriber for NotificationSubscriber {
             tracing::error!(payment_id = %event.payment_id, "could not record notification: {e}");
         }
     }
+}
+
+/// Queue the notification subscriber reads (bound to the payment-events exchange).
+pub const NOTIFICATION_QUEUE: &str = "paylink.notifications";
+
+/// Production wiring: consume payment events from `queue` into `subscriber`
+/// (reconnecting forever) and run its retry loop.
+pub fn spawn_workers(subscriber: Arc<NotificationSubscriber>, amqp_url: String, queue: &str) {
+    let queue = queue.to_owned();
+    let consumer = subscriber.clone();
+    tokio::spawn(async move {
+        loop {
+            match consume(&amqp_url, &queue, consumer.clone()).await {
+                Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
+                Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            if let Err(e) = subscriber.retry_due().await {
+                tracing::error!("notification retry failed: {e}");
+            }
+        }
+    });
 }
 
 /// The logged-in customer's notifications, newest first.
