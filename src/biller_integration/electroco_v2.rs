@@ -7,70 +7,194 @@
 //! - every request is signed: X-ElectroCo-Signature = hex HMAC-SHA256(secret, raw body)
 
 use async_trait::async_trait;
-use serde_json::Value;
+use reqwest::header::CONTENT_TYPE;
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::{Value, json};
+use std::time::Duration;
 
-use super::{BillQuote, BillerAdapter, BillerError, BillerResult, PaymentRequest};
-use crate::shared::money::Money;
+use super::{BillQuote, BillerAdapter, BillerError, BillerOutcome, BillerResult, PaymentRequest};
+use crate::shared::money::{Decimal, Money};
 
-pub struct ElectroCoV2 {}
+/// No answer within 10 s -> `BillerError::Timeout` -> payment becomes Unknown.
+const BILLER_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGNATURE_HEADER: &str = "x-electroco-signature";
+
+pub struct ElectroCoV2 {
+    base_url: String,
+    secret: String,
+    http: reqwest::Client,
+}
 
 impl ElectroCoV2 {
-    pub fn new(_base_url: impl Into<String>, _secret: impl Into<String>) -> Self {
-        Self {}
+    pub fn new(base_url: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            secret: secret.into(),
+            http: reqwest::Client::builder()
+                .timeout(BILLER_TIMEOUT)
+                .build()
+                .expect("HTTP client"),
+        }
+    }
+
+    /// From config: `ELECTROCO_URL`, `ELECTROCO_V2_SECRET`. None without a
+    /// secret, so a missing secret never silently signs with a default.
+    pub fn from_env() -> Option<Self> {
+        let secret = std::env::var("ELECTROCO_V2_SECRET").ok()?;
+        let base_url =
+            std::env::var("ELECTROCO_URL").unwrap_or_else(|_| "http://localhost:9001".into());
+        Some(Self::new(base_url, secret))
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), BillerError> {
+        let raw = body.to_string().into_bytes();
+        let request = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .header(CONTENT_TYPE, "application/json")
+            .header(SIGNATURE_HEADER, sign(&self.secret, &raw))
+            .body(raw);
+        send(request).await
+    }
+
+    async fn get(&self, path: &str) -> Result<(u16, Value), BillerError> {
+        let request = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .header(SIGNATURE_HEADER, sign(&self.secret, b""));
+        send(request).await
+    }
+}
+
+async fn send(request: reqwest::RequestBuilder) -> Result<(u16, Value), BillerError> {
+    let response = request.send().await.map_err(transport_error)?;
+    let status = response.status().as_u16();
+    let bytes = response.bytes().await.map_err(transport_error)?;
+    Ok((
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    ))
+}
+
+fn transport_error(e: reqwest::Error) -> BillerError {
+    if e.is_timeout() {
+        BillerError::Timeout
+    } else {
+        BillerError::Unreachable(e.to_string())
+    }
+}
+
+fn unexpected(http_status: u16, body: &Value) -> BillerError {
+    if http_status >= 500 {
+        BillerError::Unreachable(format!("ElectroCo answered HTTP {http_status}"))
+    } else {
+        BillerError::BadResponse(format!("ElectroCo HTTP {http_status}: {body}"))
     }
 }
 
 /// EGP -> whole piasters. Refuses an amount with a fraction of a piaster.
-pub fn to_piasters(_amount: Money) -> Result<i64, BillerError> {
-    todo!()
+pub fn to_piasters(amount: Money) -> Result<i64, BillerError> {
+    let piasters = amount * Decimal::ONE_HUNDRED;
+    if !piasters.fract().is_zero() {
+        // BadResponse is the closest variant: the request can't be expressed in v2.
+        return Err(BillerError::BadResponse(format!(
+            "{amount} EGP is not a whole number of piasters"
+        )));
+    }
+    piasters
+        .to_i64()
+        .ok_or_else(|| BillerError::BadResponse(format!("{amount} EGP is out of range")))
 }
 
 /// Whole piasters -> EGP with 2 decimal places.
-pub fn from_piasters(_piasters: i64) -> Money {
-    todo!()
+pub fn from_piasters(piasters: i64) -> Money {
+    Decimal::new(piasters, 2)
 }
 
 /// Lowercase hex HMAC-SHA256 of the raw body.
-pub fn sign(_secret: &str, _body: &[u8]) -> String {
-    todo!()
+pub fn sign(secret: &str, body: &[u8]) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac =
+        Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key size");
+    mac.update(body);
+    hex::encode(mac.finalize().into_bytes())
 }
 
 /// v2 pay body from PayLink's request (catalog fields keep their v1 names).
-pub fn pay_body(_request: &PaymentRequest) -> Result<Value, BillerError> {
-    todo!()
+pub fn pay_body(request: &PaymentRequest) -> Result<Value, BillerError> {
+    Ok(json!({
+        "paymentRef": request.reference,
+        "meterId": request.fields["meter_number"],
+        "amountPiasters": to_piasters(request.bill_amount)?,
+    }))
 }
 
 /// v2 inquiry body from the customer's catalog fields.
-pub fn inquiry_body(_fields: &Value) -> Value {
-    todo!()
+pub fn inquiry_body(fields: &Value) -> Value {
+    json!({ "meterId": fields["meter_number"] })
+}
+
+fn text(body: &Value, key: &str) -> Option<String> {
+    body[key].as_str().map(str::to_owned)
 }
 
 /// Maps a v2 pay or status reply onto the one `BillerResult` shape.
 pub fn parse_result(
-    _payment_reference: &str,
-    _http_status: u16,
-    _body: &Value,
+    payment_reference: &str,
+    http_status: u16,
+    body: &Value,
 ) -> Result<BillerResult, BillerError> {
-    todo!()
+    let result = |outcome, response_code, message| BillerResult {
+        payment_reference: payment_reference.to_owned(),
+        biller_reference: text(body, "transactionId"),
+        outcome,
+        response_code,
+        message,
+    };
+    match (http_status, body["result"].as_str()) {
+        (200, Some("PAID")) => Ok(result(BillerOutcome::Success, None, None)),
+        (200 | 422, Some("REFUSED")) => Ok(result(
+            BillerOutcome::Refused,
+            text(body, "errorCode"),
+            text(body, "errorMessage"),
+        )),
+        (404, Some("NOT_FOUND")) => Ok(result(
+            BillerOutcome::Refused,
+            Some("NOT_FOUND".into()),
+            Some("ElectroCo has no such payment".into()),
+        )),
+        _ => Err(unexpected(http_status, body)),
+    }
 }
 
 /// Maps a v2 inquiry reply onto `BillQuote`.
-pub fn parse_quote(_http_status: u16, _body: &Value) -> Result<BillQuote, BillerError> {
-    todo!()
+pub fn parse_quote(http_status: u16, body: &Value) -> Result<BillQuote, BillerError> {
+    match (http_status, body["amountDuePiasters"].as_i64()) {
+        (200, Some(piasters)) => Ok(BillQuote {
+            bill_amount: from_piasters(piasters),
+            customer_name: text(body, "customerName"),
+        }),
+        _ => Err(unexpected(http_status, body)),
+    }
 }
 
 #[async_trait]
 impl BillerAdapter for ElectroCoV2 {
-    async fn inquire(&self, _fields: &Value) -> Result<BillQuote, BillerError> {
-        todo!()
+    async fn inquire(&self, fields: &Value) -> Result<BillQuote, BillerError> {
+        let (status, body) = self.post("/v2/inquiry", &inquiry_body(fields)).await?;
+        parse_quote(status, &body)
     }
 
-    async fn pay(&self, _request: &PaymentRequest) -> Result<BillerResult, BillerError> {
-        todo!()
+    async fn pay(&self, request: &PaymentRequest) -> Result<BillerResult, BillerError> {
+        let (status, body) = self.post("/v2/pay", &pay_body(request)?).await?;
+        parse_result(&request.reference, status, &body)
     }
 
-    async fn query_status(&self, _payment_reference: &str) -> Result<BillerResult, BillerError> {
-        todo!()
+    async fn query_status(&self, payment_reference: &str) -> Result<BillerResult, BillerError> {
+        let (status, body) = self
+            .get(&format!("/v2/payments/{payment_reference}"))
+            .await?;
+        parse_result(payment_reference, status, &body)
     }
 }
 
