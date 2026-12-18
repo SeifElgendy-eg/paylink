@@ -40,7 +40,7 @@ Only Person 4 edits this file.
 ### Hard cases (write the test FIRST)
 - [x] **#5** SMS provider down → payment still Completed, 3 retries, then UNDELIVERED
 - [x] **#7** settlement file lists a payment PayLink marked Failed → discrepancy flagged
-- [ ] **#8** add a new biller → only `src/biller_integration/` + config change (test + git-diff evidence)
+- [x] **#8** add a new biller → only `src/biller_integration/` + config change (test + git-diff evidence)
 
 ### ElectroCo v2 change request
 - [x] v2 tests first: renamed fields, pounds → piasters, request signing
@@ -71,6 +71,7 @@ Only Person 4 edits this file.
 - Track 3: review and tick their sign-off box in `docs/contracts/mock-billers.md`.
 
 ## Update log (newest first)
+- 2026-12-19 00:40 — hard case #8 done: NetCo (PR #31) changed only `src/biller_integration/` (adapter + factory line), its mock, compose and the demo seed · next: load test, rollback recording, demo video
 - 2026-12-18 23:30 — swapped the `X-Account-Id` stand-in for Track 1's login token, audited reconciliation runs, un-ignored the resolve test (branch `track-4/auth-swap`) · next: hard case #8, load test
 - 2026-12-18 16:13 — Track 4 docs: ADR-2 (`docs/adr/0002-communication.md`), Observer pattern note, deployment comparison (prices checked today, with sources), 2-command README (branch `track-4/docs`) · next: hard case #8 + load test (need Track 3), demo video
 - 2026-12-18 04:56 — Reliability 2: notifications drop events for an unknown account / payment instead of retrying (this was the flaky RabbitMQ test: other tests' events tied up consumers for 2 + 4 + 8 s); `spawn_workers` takes the retry base; publisher declares + binds `NOTIFICATION_QUEUE` on every connect; 5 s confirm timeout so a hung broker can't stall the sender (branch `track-4/reliability-2`) · next: hard case #8
