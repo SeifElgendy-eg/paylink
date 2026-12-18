@@ -14,6 +14,19 @@ Money in requests/responses is a decimal **string** (e.g. `"350.00"`) unless a
 biller says otherwise (ElectroCo v2 uses integer piasters).
 Every mock answers `GET /health` → `200 {"status":"ok"}`.
 
+### Configuration (env vars)
+
+| Variable | Read by | Compose value |
+|---|---|---|
+| `ELECTROCO_URL` | app | `http://electroco-mock:9001` |
+| `AQUACO_URL` | app | `http://aquaco-mock:9002` |
+| `TOPUPNET_URL` | app | `http://topupnet-mock:9003` |
+| `SMS_URL` | app | `http://sms-mock:9004` |
+| `AMQP_URL` | app | `amqp://guest:guest@rabbitmq:5672/%2f` |
+| `ELECTROCO_V2_SECRET` | app + electroco mock | `dev-secret` (default) |
+| `PAYLINK_URL` | topupnet mock (callback target) | `http://app:${APP_PORT}` |
+| `SMS_DOWN` | sms mock | `false` (default) |
+
 ### How replies map to `BillerResult` (`src/biller_integration/mod.rs`)
 
 | Biller reply | `outcome` | `biller_reference` | `response_code` / `message` |
@@ -21,7 +34,10 @@ Every mock answers `GET /health` → `200 {"status":"ok"}`.
 | ElectroCo `PAID` · AquaCo `<Status>PAID` · TopUpNet callback `success` | `Success` | biller's ref | `null` |
 | ElectroCo `REFUSED` · AquaCo `soap:Fault` · TopUpNet callback `failed` | `Refused` | biller's ref if any | biller's error code / text |
 | TopUpNet `202 ACCEPTED` | `Pending` | `transaction_id` | `null` |
+| AquaCo status `<Status>FAILED` | `Refused` | `null` | `<ErrorCode>` (e.g. `AQ-102`) |
+| TopUpNet status `pending` | `Pending` | `transaction_id` | `null` |
 | Status query `NOT_FOUND` (biller never got it) | `Refused` | `null` | `"NOT_FOUND"` |
+| Refused **inquiry** (ElectroCo `422`, AquaCo fault on `Inquiry`) | `BillerError::BadResponse("<code> <message>")`, e.g. `"E100 Meter not found"` | | |
 | No answer in 10 s | `BillerError::Timeout` → payment `Unknown` | | |
 | Connection refused / 5xx that isn't a refusal format | `BillerError::Unreachable` | | |
 
@@ -81,6 +97,8 @@ Pounds → piasters: `Decimal * 100`, must be a whole number (never floats).
 **Base URL:** `http://aquaco-mock:9002` · `POST /soap`, `Content-Type: text/xml`,
 action in header `SOAPAction`. Any account has `120.00` due.
 Namespaces: `soap="http://schemas.xmlsoap.org/soap/envelope/"`, `aq="http://aquaco.example/billing"`.
+**Use the `aq:` XML prefix exactly** (and `soap:` for the envelope): the mock finds
+elements by their literal `<aq:Name>` tags, so another prefix bound to the same namespace won't be read.
 
 `SOAPAction: Inquiry`
 ```xml
@@ -137,6 +155,13 @@ File format: _(fill: columns)_ · Where it's dropped/read: _(fill)_
 
 ## Settlement files (reconciliation, hard case #7) — Track 4
 One CSV per biller per day, named `<biller code>-<YYYY-MM-DD>.csv`, UTF-8, header row first.
+"Biller code" = `billers.code` (e.g. `ELECTROCO`).
+**Where it's read from:** PayLink doesn't watch a folder. Support (or the nightly job)
+sends the file's text in `POST /reconciliation/run`
+(`{"biller_code", "settlement_date", "source_file", "content"}`). The same
+(biller, date, `source_file`) twice → `409`.
+Rules: `reference` 1–100 chars, listed at most once (a repeat is flagged `DUPLICATE`),
+`amount` ≥ 0 with at most 2 decimals, `source_file` ≤ 255 chars; a bad line → `400` naming the line.
 Lists only payments the biller **received**. `amount` is always pounds as a decimal
 string (ElectroCo v2 too); `settled_at` is UTC ISO-8601.
 ```csv
