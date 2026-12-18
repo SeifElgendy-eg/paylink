@@ -347,13 +347,13 @@ async fn event_published_while_broker_is_down_arrives_when_it_is_back() {
     assert_eq!(arrived, event);
 }
 
-/// How many consumers RabbitMQ sees on `queue` (passive declare: no change).
-async fn consumer_count(url: &str, queue: &str) -> u32 {
+/// RabbitMQ's view of `queue` (passive declare: changes nothing).
+async fn inspect(url: &str, queue: &str) -> lapin::Queue {
     let connection = lapin::Connection::connect(url, lapin::ConnectionProperties::default())
         .await
         .unwrap();
     let channel = connection.create_channel().await.unwrap();
-    let declared = channel
+    channel
         .queue_declare(
             queue.into(),
             lapin::options::QueueDeclareOptions {
@@ -363,8 +363,16 @@ async fn consumer_count(url: &str, queue: &str) -> u32 {
             lapin::types::FieldTable::default(),
         )
         .await
-        .unwrap();
-    declared.consumer_count()
+        .unwrap()
+}
+
+async fn consumer_count(url: &str, queue: &str) -> u32 {
+    inspect(url, queue).await.consumer_count()
+}
+
+/// Messages waiting in `queue`.
+async fn queued(url: &str, queue: &str) -> u32 {
+    inspect(url, queue).await.message_count()
 }
 
 // spawn_workers puts 8 consumers on the notification queue, so a slow SMS
@@ -422,28 +430,29 @@ async fn parallel_consumers_never_double_send(pool: sqlx::PgPool) {
     let sms = FakeSms::default();
     let queue = format!("test.{}", Uuid::new_v4());
     declare_queue(&url, &queue, true).await.unwrap();
+    // Fill the queue first, then start the consumers, so 8 of them take a
+    // copy at the same moment (published one by one they arrive spread out).
+    let publisher = RabbitMqPublisher::new(url.clone());
+    let event = event(payment, customer, "PAY-MQ-PAR", PaymentStatus::Completed);
+    for _ in 0..10 {
+        publisher.publish(event.clone()).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while queued(&url, &queue).await < 10 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
     spawn_workers(
         Arc::new(NotificationSubscriber::new(
             pool.clone(),
             Arc::new(sms.clone()),
             Arc::new(FixedClock::at(start_time())),
         )),
-        url.clone(),
+        url,
         &queue,
         true,
     );
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        while consumer_count(&url, &queue).await < 2 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
-
-    let publisher = RabbitMqPublisher::new(url);
-    let event = event(payment, customer, "PAY-MQ-PAR", PaymentStatus::Completed);
-    for _ in 0..10 {
-        publisher.publish(event.clone()).await;
-    }
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while sms.attempts() < 2 {
             tokio::time::sleep(Duration::from_millis(100)).await;
