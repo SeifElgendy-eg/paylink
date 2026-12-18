@@ -1,6 +1,6 @@
 # Track 3 — Payment engine + Biller adapters (critical path)
 
-**Owner:** Person 3 — Marwan · **Reviewer:** Shade
+**Owner:** Person 3 — Marwan · **Reviewer:** Seif Eldin Elgendy
 **Folders:** `src/payment_processing/` (except refunds), `src/biller_integration/` (except ElectroCo v2 + NetCo)
 **Table:** payments
 **FRs:** FR-8..FR-15, FR-20 · **Hard cases:** #1, #2, #3, #6
