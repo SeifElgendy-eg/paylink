@@ -9,6 +9,7 @@
 pub mod aquaco;
 pub mod electroco_v1;
 pub mod electroco_v2;
+pub mod netco;
 pub mod routes;
 pub mod topupnet;
 
@@ -81,6 +82,7 @@ impl BillerFactory {
                 .map(|adapter| Arc::new(adapter) as Arc<dyn BillerAdapter>),
             "aquaco" => Some(Arc::new(aquaco::AquaCo::from_env())),
             "topupnet" => Some(Arc::new(topupnet::TopUpNet::from_env())),
+            "netco" => Some(Arc::new(netco::NetCo::from_env())),
             _ => None,
         }
     }
