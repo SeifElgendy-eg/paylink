@@ -119,3 +119,14 @@ pub fn event(
         occurred_at: start_time(),
     }
 }
+
+pub async fn insert_support(pool: &PgPool, phone: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO accounts (full_name, phone_number, email, password_hash, role, verification_level)
+         VALUES ('Support Agent', $1, $1 || '@test.local', 'hash', 'SUPPORT', 'VERIFIED') RETURNING id",
+    )
+    .bind(phone)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
