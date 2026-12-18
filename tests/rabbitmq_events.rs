@@ -504,29 +504,59 @@ async fn publisher_declares_the_subscriber_queue_before_sending() {
     let queue = format!("test.publisher.{}", Uuid::new_v4());
     assert_eq!(try_queued(&url, &queue).await, None, "no queue yet");
 
+    let event = sample_event(Uuid::new_v4());
     RabbitMqPublisher::with_queues(url.clone(), vec![queue.clone()])
-        .publish(sample_event(Uuid::new_v4()))
+        .publish(event.clone())
         .await;
-    let waiting = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(n @ 1..) = try_queued(&url, &queue).await {
-                return n;
-            }
+    // Wait until the publisher has declared it (a basic_get on a missing
+    // queue would close the channel).
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while try_queued(&url, &queue).await.is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    // The exchange is fanout: once bound, the queue also gets other tests'
+    // events, so look for ours instead of counting.
+    let connection = lapin::Connection::connect(&url, lapin::ConnectionProperties::default())
+        .await
+        .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let got = channel
+                .basic_get(
+                    queue.as_str().into(),
+                    lapin::options::BasicGetOptions { no_ack: true },
+                )
+                .await;
+            match got {
+                Ok(Some(message)) => {
+                    if paylink::shared::events::decode(&message.data)
+                        .is_some_and(|e| e.payment_id == event.payment_id)
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(e) => panic!("queue was never declared: {e}"),
+            }
         }
     })
     .await;
 
     // The queue is durable: remove it whatever happened.
-    let connection = lapin::Connection::connect(&url, lapin::ConnectionProperties::default())
+    let cleanup = lapin::Connection::connect(&url, lapin::ConnectionProperties::default())
         .await
         .unwrap();
-    let channel = connection.create_channel().await.unwrap();
-    channel
+    cleanup
+        .create_channel()
+        .await
+        .unwrap()
         .queue_delete(queue.as_str().into(), Default::default())
         .await
         .unwrap();
-    assert_eq!(waiting.expect("event kept in the declared queue"), 1);
+    assert!(found.is_ok(), "our event waited in the declared queue");
 }
 
 /// A proxy whose open connections can be frozen: the sockets stay open but no
