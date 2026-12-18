@@ -13,24 +13,24 @@ Only Person 2 edits this file.
 ## TODO
 
 ### First — shared test data everyone's tests use
-- [ ] Seed migration: ElectroCo (electricity, `electroco_v1`), AquaCo (water, `aquaco`), TopUpNet (mobile, `topupnet`), NetCo (internet, `netco`) + their services and required fields, fee rules (section 5), the 4 fraud rules with default limits. Push early — Tracks 1, 3, 4 depend on it.
+- [x] Seed migration: ElectroCo (electricity, `electroco_v1`), AquaCo (water, `aquaco`), TopUpNet (mobile, `topupnet`), NetCo (internet, `netco`) + their services and required fields, fee rules (section 5), the 4 fraud rules with default limits. Push early — Tracks 1, 3, 4 depend on it.
 
 ### Start now — pure unit tests, no DB needed
-- [ ] Fixed fee 2.50 (electricity, water)
-- [ ] Percentage 1.5%, min 1.00 (mobile top-up) — test 50 EGP → 1.00, 1,000 EGP → 15.00
-- [ ] Tiered 2.00 up to 200 / 4.00 above (internet) — test exactly 200.00 and 200.01
-- [ ] Promotion 0.00 inside start/end, normal fee outside (use `FixedClock`)
-- [ ] Rule: blocked account (incl. `blocked_until` in the future)
-- [ ] Rule: velocity >5 in 60 s → reject + block 10 min
-- [ ] Rule: single payment 5.00 .. 10,000.00 — test 4.99, 5.00, 10,000.00, 10,000.01
-- [ ] Rule: daily 5,000 basic / 30,000 verified — test exactly at the limit
-- [ ] `FraudRuleChain::run` stops at first rejection, runs in `chain_order` (it already implements `FraudChecker`)
-- [ ] Agent commission = 40% of fee (FR-17)
+- [x] Fixed fee 2.50 (electricity, water)
+- [x] Percentage 1.5%, min 1.00 (mobile top-up) — test 50 EGP → 1.00, 1,000 EGP → 15.00
+- [x] Tiered 2.00 up to 200 / 4.00 above (internet) — test exactly 200.00 and 200.01
+- [x] Promotion 0.00 inside start/end, normal fee outside (use `FixedClock`)
+- [x] Rule: blocked account (incl. `blocked_until` in the future)
+- [x] Rule: velocity >5 in 60 s → reject + block 10 min
+- [x] Rule: single payment 5.00 .. 10,000.00 — test 4.99, 5.00, 10,000.00, 10,000.01
+- [x] Rule: daily 5,000 basic / 30,000 verified — test exactly at the limit
+- [x] `FraudRuleChain::run` stops at first rejection, runs in `chain_order` (it already implements `FraudChecker`)
+- [x] Agent commission = 40% of fee (FR-17)
 
 ### Database + endpoints (tests first)
-- [ ] `find_service` + `FeeService::quote` reading current rules from DB
-- [ ] Fraud chain loaded from `fraud_rules` rows
-- [ ] FR-7 `GET /billers` (services + required fields)
+- [x] `find_service` + `FeeService::quote` reading current rules from DB
+- [x] Fraud chain loaded from `fraud_rules` rows
+- [x] FR-7 `GET /billers` (services + required fields)
 - [ ] FR-6 `POST /admin/billers`, `PATCH /admin/billers/{id}` (+ audit)
 - [ ] FR-6 `POST /admin/services`, `PATCH /admin/services/{id}` (+ audit)
 - [ ] FR-24 `PUT /admin/fee-rules/{id}` — test: next inquiry uses new fee, no restart
@@ -54,9 +54,12 @@ Only Person 2 edits this file.
 - Refund approval needs `WalletService::credit` (Track 1) and `EventPublisher` (Track 4) — test with `FakeWallet` + `InMemoryPublisher` until they merge.
 
 ## Update log (newest first)
-- _(add a line after every task)_
+- 2026-12-18 19:55 — fee strategies, fraud chain (from `fraud_rules`), `find_service`, `GET /billers`, migration 0008 (default fraud rules) + demo catalog seed (`SEED_DEMO_DATA`); done by Shade with Claude while Person 2 is away (branch `track-2/fees-fraud-catalog`) · next: admin endpoints, refunds, daily totals
 
 ## Prompt log (reviewer copies these into `docs/prompt-log.md` on merge)
 
 | Date | Author | Stage | Tool and model | Prompt | Summary of answer | Verdict (accepted, fixed, rejected) and why |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-18 | Shade | Design | Claude Code (Opus 5.5) | "Seed the shared billers as Track 2's migration (AGENTS rule 14)" | Claude found many tests already insert a biller with code ELECTROCO, so a catalog migration would break them; proposed: fraud rules in migration 0008, billers/services/fees in `seed/demo_catalog.sql` applied at startup with `SEED_DEMO_DATA=true` | Fixed — rule 14 changed to match; tests call `seed_demo` when they need the catalog |
+| 2026-12-18 | Shade | Test | Claude Code (Opus 5.5) | "Write the red tests for fees and fraud from section 5 and FR-16..19" | Boundary tests (200.00 vs 200.01, 4.99/10000.01, exactly at the daily limit, 6th payment in window) + DB tests for promotions and live rule edits (FR-24) | Accepted |
+| 2026-12-18 | Shade | Implement | Claude Code (Opus 5.5) | "Make them green" | A stored rule missing a value now returns an error instead of silently charging 0.00 | Accepted — a missing value must not become a free payment |
