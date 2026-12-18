@@ -2,12 +2,171 @@
 //! Contract: docs/contracts/mock-billers.md
 
 use axum::Router;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const CUSTOMER: &str = "Mona Hassan";
+const AMOUNT_DUE: &str = "120.00";
+
+/// Pay outcome remembered for the Status action: `Ok(confirmation)` or `Err(error code)`.
+type Outcome = Result<String, &'static str>;
 
 #[derive(Clone, Default)]
-pub struct AppState {}
+pub struct AppState {
+    payments: Arc<Mutex<HashMap<String, Outcome>>>,
+    counter: Arc<AtomicU64>,
+}
 
-pub fn app(_state: AppState) -> Router {
+#[derive(Deserialize)]
+struct Faults {
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    force_fail: bool,
+}
+
+pub fn app(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/health",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"status":"ok"}"#,
+                )
+            }),
+        )
+        .route("/soap", post(soap))
+        .with_state(state)
+}
+
+async fn soap(
+    State(state): State<AppState>,
+    Query(f): Query<Faults>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Some(ms) = f.delay_ms {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    let action = headers
+        .get("soapaction")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .trim_matches('"');
+    let field = |name| tag(&body, name).unwrap_or_default();
+
+    match action {
+        "Inquiry" if f.force_fail => fault("AQ-101", "Account suspended"),
+        "Inquiry" => ok(&format!(
+            "<aq:InquiryResponse><aq:AccountNumber>{}</aq:AccountNumber><aq:CustomerName>{CUSTOMER}</aq:CustomerName><aq:AmountDue>{AMOUNT_DUE}</aq:AmountDue></aq:InquiryResponse>",
+            escape(&field("AccountNumber"))
+        )),
+        "Pay" => {
+            let reference = field("Reference");
+            let outcome = match Decimal::from_str(&field("Amount")) {
+                _ if f.force_fail => Err("AQ-101"),
+                Ok(amount) if amount <= Decimal::from_str(AMOUNT_DUE).unwrap() => {
+                    let n = state.counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(format!("AQ-{n:04}"))
+                }
+                Ok(_) => Err("AQ-102"),
+                Err(_) => Err("AQ-100"),
+            };
+            state
+                .payments
+                .lock()
+                .unwrap()
+                .insert(reference.clone(), outcome.clone());
+            match outcome {
+                Ok(confirmation) => ok(&format!(
+                    "<aq:PayResponse><aq:Reference>{}</aq:Reference><aq:Status>PAID</aq:Status><aq:ConfirmationNumber>{confirmation}</aq:ConfirmationNumber></aq:PayResponse>",
+                    escape(&reference)
+                )),
+                Err(code) => fault(code, fault_text(code)),
+            }
+        }
+        "Status" => {
+            let reference = field("Reference");
+            let status = match state.payments.lock().unwrap().get(&reference) {
+                None => "<aq:Status>NOT_FOUND</aq:Status>".to_owned(),
+                Some(Ok(_)) => "<aq:Status>PAID</aq:Status>".to_owned(),
+                Some(Err(code)) => {
+                    format!("<aq:Status>FAILED</aq:Status><aq:ErrorCode>{code}</aq:ErrorCode>")
+                }
+            };
+            ok(&format!(
+                "<aq:StatusResponse><aq:Reference>{}</aq:Reference>{status}</aq:StatusResponse>",
+                escape(&reference)
+            ))
+        }
+        _ => fault("AQ-100", "Unknown SOAPAction"),
+    }
+}
+
+fn fault_text(code: &str) -> &'static str {
+    match code {
+        "AQ-101" => "Account suspended",
+        "AQ-102" => "Amount exceeds bill balance",
+        _ => "Invalid request",
+    }
+}
+
+fn envelope(status: StatusCode, inner: &str) -> Response {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aq="http://aquaco.example/billing"><soap:Body>{inner}</soap:Body></soap:Envelope>"#
+    );
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response()
+}
+
+fn ok(inner: &str) -> Response {
+    envelope(StatusCode::OK, inner)
+}
+
+/// SOAP 1.1 faults travel with HTTP 500.
+fn fault(code: &str, text: &str) -> Response {
+    envelope(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &format!(
+            "<soap:Fault><faultcode>soap:Client</faultcode><faultstring>{text}</faultstring><detail><aq:ErrorCode>{code}</aq:ErrorCode></detail></soap:Fault>"
+        ),
+    )
+}
+
+/// Text of the first `<aq:name>` element, unescaped.
+// shortcut: string search, not a real XML parser; fine for the fixed envelopes in the contract.
+fn tag(xml: &str, name: &str) -> Option<String> {
+    let open = format!("<aq:{name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&format!("</aq:{name}>"))?;
+    Some(
+        xml[start..end]
+            .trim()
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[tokio::main]
