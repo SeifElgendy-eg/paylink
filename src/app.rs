@@ -76,6 +76,7 @@ impl AppState {
     crate::payment_processing::routes::inquiry,
     crate::payment_processing::routes::pay,
     crate::payment_processing::routes::get_payment,
+    crate::payment_processing::routes::topupnet_callback,
     crate::notifications::routes::list,
     crate::reconciliation::routes::run,
     crate::reconciliation::routes::reports,

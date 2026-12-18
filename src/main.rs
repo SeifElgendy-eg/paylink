@@ -62,6 +62,12 @@ async fn main() {
         None => tracing::warn!("AMQP_URL not set: notification workers not started"),
     }
 
+    // Track 3: re-query billers about Unknown payments every 30 s (FR-13).
+    tokio::spawn(paylink::payment_processing::jobs::requery_loop(
+        state.db.clone(),
+        state.events.clone(),
+    ));
+
     let app = build_router(state);
 
     let addr = format!("0.0.0.0:{}", config.port);

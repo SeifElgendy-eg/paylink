@@ -50,6 +50,7 @@ Only Person 3 edits this file.
 - Nothing blocks you: depend on the traits (`WalletService`, `FeeService`, `FraudChecker`, `BillerAdapter`, `EventPublisher`) and test with `FakeWallet`, `FakeFees`, `AllowAllFraud`/`RejectAllFraud`, `FakeBiller`, `InMemoryPublisher`, `FixedClock`.
 
 ## Update log (newest first)
+- 2026-12-19 00:30 — POST /callbacks/topupnet route (FR-14, duplicate ignored) + 30 s background re-query loop that asks each payment's own biller (FR-13) (branch track-3/callback-requery) · next: review & merge
 - 2026-12-18 17:05 — Completed payment engine (FR-8, FR-9/10/12, FR-13, FR-14, FR-20), `GET /payments/{reference}` route, hard cases #1/#2/#3/#6 integration tests, ADR-0003, and State + Adapter/Factory pattern notes (`track-3/payment-endpoints`) · Track 3 ready for review
 - 2026-12-18 15:47 — Implemented ElectroCo v1, AquaCo (SOAP/XML), TopUpNet adapters, 10 s timeout, and `BillerFactory::for_key` with TDD (`track-3/biller-adapters`) · next: payment flow endpoints (FR-8..FR-14, FR-20)
 - 2026-12-18 14:41 — Implemented PaymentStatus State pattern + PaymentTimeline stamping/history with TDD (`track-3/payment-states`) · next: ElectroCo/AquaCo/TopUpNet biller adapters

@@ -675,9 +675,42 @@ pub async fn handle_topupnet_callback(
     })
 }
 
-/// FR-13: Re-query all `Unknown` payments where `next_requery_at <= clock.now()`.
+/// FR-13: Re-query all `Unknown` payments where `next_requery_at <= clock.now()`,
+/// all through `deps.biller`. Use [`requery_due_payments_for_service`] when
+/// payments of different billers may be due.
 pub async fn requery_due_payments(
     db: &PgPool,
+    deps: &PaymentDeps<'_>,
+) -> AppResult<Vec<PaymentRecord>> {
+    requery_due(db, None, deps).await
+}
+
+/// Biller services that have at least one `Unknown` payment due for a re-query.
+pub async fn services_with_due_requeries(db: &PgPool, now: DateTime<Utc>) -> AppResult<Vec<Uuid>> {
+    let services = sqlx::query_scalar(
+        "SELECT DISTINCT biller_service_id FROM payments
+         WHERE status = $1 AND next_requery_at IS NOT NULL AND next_requery_at <= $2",
+    )
+    .bind(PaymentStatus::Unknown)
+    .bind(now)
+    .fetch_all(db)
+    .await?;
+    Ok(services)
+}
+
+/// FR-13: like [`requery_due_payments`], but only the payments of one biller
+/// service, so `deps.biller` is always that service's own adapter.
+pub async fn requery_due_payments_for_service(
+    db: &PgPool,
+    biller_service_id: Uuid,
+    deps: &PaymentDeps<'_>,
+) -> AppResult<Vec<PaymentRecord>> {
+    requery_due(db, Some(biller_service_id), deps).await
+}
+
+async fn requery_due(
+    db: &PgPool,
+    biller_service_id: Option<Uuid>,
     deps: &PaymentDeps<'_>,
 ) -> AppResult<Vec<PaymentRecord>> {
     let now = deps.clock.now();
@@ -687,9 +720,11 @@ pub async fn requery_due_payments(
          WHERE status = 'UNKNOWN'
            AND next_requery_at IS NOT NULL
            AND next_requery_at <= $1
+           AND ($2::uuid IS NULL OR biller_service_id = $2)
          ORDER BY next_requery_at ASC"
     ))
     .bind(now)
+    .bind(biller_service_id)
     .fetch_all(db)
     .await?;
 
