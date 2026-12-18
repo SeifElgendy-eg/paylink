@@ -44,8 +44,8 @@ Only Person 2 edits this file.
 - [ ] Reject → no ledger entry, audit + notification with reason
 
 ### Docs
-- [ ] Pattern notes: Strategy — use `docs/report/pattern-note-template.md`
-- [ ] Pattern notes: Chain of Responsibility
+- [x] Pattern notes: Strategy — use `docs/report/pattern-note-template.md`
+- [x] Pattern notes: Chain of Responsibility
 
 ---
 
@@ -54,6 +54,7 @@ Only Person 2 edits this file.
 - Refund approval needs `WalletService::credit` (Track 1) and `EventPublisher` (Track 4) — test with `FakeWallet` + `InMemoryPublisher` until they merge.
 
 ## Update log (newest first)
+- 2026-12-18 23:50 — Strategy and Chain of Responsibility pattern notes (`docs/report/`) · next: admin endpoints, refunds, daily totals
 - 2026-12-18 19:55 — fee strategies, fraud chain (from `fraud_rules`), `find_service`, `GET /billers`, migration 0008 (default fraud rules) + demo catalog seed (`SEED_DEMO_DATA`); done by Shade with Claude while Person 2 is away (branch `track-2/fees-fraud-catalog`) · next: admin endpoints, refunds, daily totals
 
 ## Prompt log (reviewer copies these into `docs/prompt-log.md` on merge)
