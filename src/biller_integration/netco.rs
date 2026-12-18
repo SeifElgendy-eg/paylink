@@ -63,22 +63,101 @@ fn account_number(fields: &Value) -> Result<&str, BillerError> {
 }
 
 /// The one-line CSV batch for a payment (header + line).
-pub fn batch_csv(_request: &PaymentRequest) -> Result<String, BillerError> {
-    todo!()
+pub fn batch_csv(request: &PaymentRequest) -> Result<String, BillerError> {
+    Ok(format!(
+        "reference,account_number,amount\n{},{},{:.2}\n",
+        request.reference,
+        account_number(&request.fields)?,
+        request.bill_amount
+    ))
+}
+
+/// The first data line (after the header) split into columns.
+fn first_line(body: &str) -> Result<Vec<&str>, BillerError> {
+    body.lines()
+        .nth(1)
+        .map(|line| line.split(',').map(str::trim).collect())
+        .ok_or_else(|| BillerError::BadResponse("NetCo sent no data line".into()))
+}
+
+fn unexpected(http_status: u16, body: &str) -> BillerError {
+    if http_status >= 500 {
+        BillerError::Unreachable(format!("NetCo answered HTTP {http_status}"))
+    } else {
+        BillerError::BadResponse(format!("NetCo HTTP {http_status}: {body}"))
+    }
+}
+
+fn non_empty(s: Option<&&str>) -> Option<String> {
+    s.filter(|v| !v.is_empty()).map(|v| v.to_string())
 }
 
 /// `account_number,amount_due,customer_name` (header first) → quote.
-pub fn parse_account(_http_status: u16, _body: &str) -> Result<BillQuote, BillerError> {
-    todo!()
+pub fn parse_account(http_status: u16, body: &str) -> Result<BillQuote, BillerError> {
+    if http_status != 200 {
+        return Err(unexpected(http_status, body));
+    }
+    let cols = first_line(body)?;
+    Ok(BillQuote {
+        bill_amount: money(cols.get(1).copied().unwrap_or_default())?,
+        customer_name: non_empty(cols.get(2)),
+    })
 }
 
 /// `reference,status,netco_ref,error_code` (header first) → common result.
 pub fn parse_batch_result(
-    _payment_reference: &str,
-    _http_status: u16,
-    _body: &str,
+    payment_reference: &str,
+    http_status: u16,
+    body: &str,
 ) -> Result<BillerResult, BillerError> {
-    todo!()
+    let result = |outcome, biller_reference, response_code, message| BillerResult {
+        payment_reference: payment_reference.to_owned(),
+        biller_reference,
+        outcome,
+        response_code,
+        message,
+    };
+    match http_status {
+        200 => {}
+        404 => {
+            return Ok(result(
+                BillerOutcome::Refused,
+                None,
+                Some("NOT_FOUND".into()),
+                Some("NetCo has no such payment".into()),
+            ));
+        }
+        _ => return Err(unexpected(http_status, body)),
+    }
+    let cols = first_line(body)?;
+    if cols.first() != Some(&payment_reference) {
+        return Err(BillerError::BadResponse(format!(
+            "NetCo answered for another payment: {body}"
+        )));
+    }
+    match cols.get(1).copied() {
+        Some("ACCEPTED") => Ok(result(
+            BillerOutcome::Success,
+            non_empty(cols.get(2)),
+            None,
+            None,
+        )),
+        Some("REJECTED") => {
+            let code = non_empty(cols.get(3));
+            Ok(result(
+                BillerOutcome::Refused,
+                None,
+                code.clone(),
+                Some(format!(
+                    "NetCo rejected the payment ({})",
+                    code.unwrap_or_default()
+                )),
+            ))
+        }
+        _ => Err(BillerError::BadResponse(format!(
+            "unknown NetCo status: {body}"
+        ))),
+    }
 }
 
 #[async_trait]
@@ -106,7 +185,6 @@ impl BillerAdapter for NetCo {
     }
 }
 
-#[allow(dead_code)]
 fn money(s: &str) -> Result<Money, BillerError> {
     Money::from_str(s.trim()).map_err(|_| BillerError::BadResponse(format!("invalid amount: {s}")))
 }
