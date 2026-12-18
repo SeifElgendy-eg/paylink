@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
 use crate::shared::clock::Clock;
-use crate::shared::events::{EventSubscriber, PaymentEvent, consume};
+use crate::shared::events::{EventSubscriber, PaymentEvent, SubscriberError, consume};
 
 /// Retries after the first attempt, before a notification is UNDELIVERED (FR-23).
 pub const MAX_RETRIES: i16 = 3;
@@ -115,17 +115,23 @@ impl SmsClient for HttpSmsClient {
 /// Customer text for a payment event; None for states nobody is told about.
 pub fn message_for(event: &PaymentEvent) -> Option<String> {
     let reference = &event.reference;
+    let total = event.total_amount;
     let text = match event.status {
-        PaymentStatus::Completed => format!("PayLink: payment {reference} completed."),
+        PaymentStatus::Completed => format!(
+            "PayLink: payment {reference} completed: bill {} EGP + fee {} EGP = {total} EGP.",
+            event.bill_amount, event.service_fee
+        ),
         PaymentStatus::Failed => format!(
-            "PayLink: payment {reference} failed: {}. The held money is back in your wallet.",
+            "PayLink: payment {reference} failed: {}. The held {total} EGP is back in your wallet.",
             event.reason.as_deref().unwrap_or("the biller refused it")
         ),
         PaymentStatus::Refunded => {
-            format!("PayLink: payment {reference} was refunded to your wallet.")
+            format!(
+                "PayLink: payment {reference} was refunded: {total} EGP is back in your wallet."
+            )
         }
         PaymentStatus::Unknown => format!(
-            "PayLink: payment {reference} is still processing. Your money stays held until the biller confirms."
+            "PayLink: payment {reference} is still processing. Your {total} EGP stays held until the biller confirms."
         ),
         PaymentStatus::Initiated
         | PaymentStatus::FundsHeld
@@ -160,27 +166,48 @@ impl NotificationSubscriber {
         Self { db, sms, clock }
     }
 
-    /// Retries every FAILED notification whose `next_retry_at` has come.
-    /// Returns how many were attempted.
+    /// Sends every PENDING or FAILED notification whose `next_retry_at` has
+    /// come (a PENDING one was never sent, e.g. after a crash). Returns how
+    /// many were attempted.
     pub async fn retry_due(&self) -> Result<usize, sqlx::Error> {
-        // Row locks (SKIP LOCKED) so two workers never send the same retry twice.
-        let mut tx = self.db.begin().await?;
-        let due: Vec<(Uuid, Channel, String, String, i16)> = sqlx::query_as(
-            "SELECT id, channel, recipient, message, retry_count FROM notifications
-             WHERE status = $1 AND next_retry_at <= $2
-             ORDER BY next_retry_at LIMIT 100
-             FOR UPDATE SKIP LOCKED",
-        )
-        .bind(NotificationStatus::Failed)
-        .bind(self.clock.now())
-        .fetch_all(&mut *tx)
-        .await?;
-        for (id, channel, recipient, message, retries) in &due {
-            self.attempt(&mut tx, *id, *channel, recipient, message, retries + 1)
-                .await?;
+        let mut attempted = 0;
+        while self.send_one(None).await? {
+            attempted += 1;
         }
+        Ok(attempted)
+    }
+
+    /// Locks ONE sendable row (`id`, or else the next due one), sends it and
+    /// stores the result in the same transaction, so a lock is held for one
+    /// send only and two workers never send the same row. False if none.
+    async fn send_one(&self, id: Option<Uuid>) -> Result<bool, sqlx::Error> {
+        let mut tx = self.db.begin().await?;
+        let row: Option<(Uuid, Channel, String, String, NotificationStatus, i16)> = sqlx::query_as(
+            "SELECT id, channel, recipient, message, status, retry_count FROM notifications
+                 WHERE status IN ($1, $2)
+                   AND (id = $3 OR ($3::uuid IS NULL AND next_retry_at <= $4))
+                 ORDER BY next_retry_at LIMIT 1
+                 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(NotificationStatus::Pending)
+        .bind(NotificationStatus::Failed)
+        .bind(id)
+        .bind(self.clock.now())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, channel, recipient, message, status, retries)) = row else {
+            return Ok(false);
+        };
+        // A PENDING row's send is its first attempt, not a retry.
+        let retry_count = if status == NotificationStatus::Pending {
+            retries
+        } else {
+            retries + 1
+        };
+        self.attempt(&mut tx, id, channel, &recipient, &message, retry_count)
+            .await?;
         tx.commit().await?;
-        Ok(due.len())
+        Ok(true)
     }
 
     /// Sends once and stores the result. `retry_count` = retries done including this one.
@@ -223,12 +250,22 @@ impl NotificationSubscriber {
             .bind(event.customer_account_id)
             .fetch_one(&self.db)
             .await?;
-        let mut conn = self.db.acquire().await?;
+        // A redelivered event must not notify twice: per-payment lock, then
+        // insert only if this (payment, channel, message) isn't there yet.
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
+            .bind(event.payment_id)
+            .execute(&mut *tx)
+            .await?;
+        let mut new_rows = Vec::new();
         for channel in [Channel::Sms, Channel::Push] {
             // shortcut: push goes to the phone number too; no device tokens in the schema.
-            let id: Uuid = sqlx::query_scalar(
-                "INSERT INTO notifications (payment_id, account_id, channel, recipient, message, status)
-                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            let id: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO notifications (payment_id, account_id, channel, recipient, message, status, next_retry_at)
+                 SELECT $1, $2, $3, $4, $5, $6, $7
+                 WHERE NOT EXISTS (SELECT 1 FROM notifications
+                                   WHERE payment_id = $1 AND channel = $3 AND message = $5)
+                 RETURNING id",
             )
             .bind(event.payment_id)
             .bind(event.customer_account_id)
@@ -236,10 +273,15 @@ impl NotificationSubscriber {
             .bind(&phone)
             .bind(message)
             .bind(NotificationStatus::Pending)
-            .fetch_one(&mut *conn)
+            // Due from the start: if we crash before sending, retry_due finds it.
+            .bind(self.clock.now() + RETRY_AFTER)
+            .fetch_optional(&mut *tx)
             .await?;
-            self.attempt(&mut conn, id, channel, &phone, message, 0)
-                .await?;
+            new_rows.extend(id);
+        }
+        tx.commit().await?;
+        for id in new_rows {
+            self.send_one(Some(id)).await?;
         }
         Ok(())
     }
@@ -247,15 +289,17 @@ impl NotificationSubscriber {
 
 #[async_trait]
 impl EventSubscriber for NotificationSubscriber {
-    /// Errors are logged, never returned: a notification problem must not
-    /// reach the payment (hard case #5).
-    async fn on_event(&self, event: &PaymentEvent) {
+    /// A provider outage is not an error (the row is stored and retried).
+    /// A database error is returned so the consumer requeues the event; it
+    /// never reaches the payment, which published and moved on (hard case #5).
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
         let Some(message) = message_for(event) else {
-            return;
+            return Ok(());
         };
-        if let Err(e) = self.notify(event, &message).await {
+        self.notify(event, &message).await.map_err(|e| {
             tracing::error!(payment_id = %event.payment_id, "could not record notification: {e}");
-        }
+            e.into()
+        })
     }
 }
 
@@ -263,13 +307,18 @@ impl EventSubscriber for NotificationSubscriber {
 pub const NOTIFICATION_QUEUE: &str = "paylink.notifications";
 
 /// Production wiring: consume payment events from `queue` into `subscriber`
-/// (reconnecting forever) and run its retry loop.
-pub fn spawn_workers(subscriber: Arc<NotificationSubscriber>, amqp_url: String, queue: &str) {
+/// (reconnecting forever) and run its retry loop. `auto_delete` is for tests.
+pub fn spawn_workers(
+    subscriber: Arc<NotificationSubscriber>,
+    amqp_url: String,
+    queue: &str,
+    auto_delete: bool,
+) {
     let queue = queue.to_owned();
     let consumer = subscriber.clone();
     tokio::spawn(async move {
         loop {
-            match consume(&amqp_url, &queue, consumer.clone()).await {
+            match consume(&amqp_url, &queue, auto_delete, consumer.clone()).await {
                 Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
                 Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
             }
@@ -318,6 +367,9 @@ mod tests {
             customer_account_id: Uuid::nil(),
             status,
             reason: reason.map(Into::into),
+            bill_amount: crate::shared::money::dec!(350.00),
+            service_fee: crate::shared::money::dec!(2.50),
+            total_amount: crate::shared::money::dec!(352.50),
             occurred_at: Utc::now(),
         }
     }
@@ -333,6 +385,15 @@ mod tests {
             let text = message_for(&event(status, None)).expect("message");
             assert!(text.contains("PAY-20261218-0001"), "{status:?}: {text}");
         }
+    }
+
+    // FR-22: the SMS shows bill amount, fee and total.
+    #[test]
+    fn completed_message_has_the_amounts() {
+        let text = message_for(&event(PaymentStatus::Completed, None)).unwrap();
+        assert!(text.contains("350.00"), "{text}");
+        assert!(text.contains("2.50"), "{text}");
+        assert!(text.contains("352.50"), "{text}");
     }
 
     #[test]

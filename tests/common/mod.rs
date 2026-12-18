@@ -116,6 +116,10 @@ pub fn event(
         customer_account_id: customer,
         status,
         reason: None,
+        // same amounts insert_payment stores
+        bill_amount: paylink::shared::money::dec!(350.00),
+        service_fee: paylink::shared::money::dec!(2.50),
+        total_amount: paylink::shared::money::dec!(352.50),
         occurred_at: start_time(),
     }
 }

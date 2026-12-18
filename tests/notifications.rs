@@ -51,7 +51,8 @@ async fn completed_payment_sends_sms_and_push(pool: PgPool) {
             "PAY-N-1",
             PaymentStatus::Completed,
         ))
-        .await;
+        .await
+        .unwrap();
 
     let rows = rows(&pool).await;
     assert_eq!(rows.len(), 2);
@@ -94,7 +95,8 @@ async fn states_nobody_is_told_about_write_nothing(pool: PgPool) {
             "PAY-N-2",
             PaymentStatus::SentToBiller,
         ))
-        .await;
+        .await
+        .unwrap();
 
     assert!(rows(&pool).await.is_empty());
     assert_eq!(sms.attempts(), 0);
@@ -112,7 +114,8 @@ async fn failed_notification_is_retried_when_due_and_sent(pool: PgPool) {
 
     notifier
         .on_event(&event(payment, customer, "PAY-N-3", PaymentStatus::Failed))
-        .await;
+        .await
+        .unwrap();
     assert!(
         rows(&pool)
             .await
@@ -166,10 +169,12 @@ async fn get_notifications_lists_only_the_customers_own(pool: PgPool) {
     let notifier = subscriber(&pool, &FakeSms::default(), &FixedClock::at(start_time()));
     notifier
         .on_event(&event(pay_a, alice, "PAY-A", PaymentStatus::Completed))
-        .await;
+        .await
+        .unwrap();
     notifier
         .on_event(&event(pay_b, bob, "PAY-B", PaymentStatus::Completed))
-        .await;
+        .await
+        .unwrap();
 
     let (status, body) = get(
         build_router(AppState::from_pool(pool)),
@@ -194,4 +199,132 @@ async fn get_notifications_without_a_customer_is_401(pool: PgPool) {
         get(app, Some("not-a-uuid")).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+// A repeated PaymentEvent (RabbitMQ redelivery) must not notify twice.
+#[sqlx::test]
+async fn repeated_event_creates_no_duplicate_rows_or_sends(pool: PgPool) {
+    let customer = insert_customer(&pool, "01066666666").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    let payment = insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-N-DUP",
+        PaymentStatus::Completed,
+    )
+    .await;
+    let sms = FakeSms::default();
+    let notifier = subscriber(&pool, &sms, &FixedClock::at(start_time()));
+    let event = event(payment, customer, "PAY-N-DUP", PaymentStatus::Completed);
+
+    notifier.on_event(&event).await.unwrap();
+    notifier.on_event(&event).await.unwrap();
+
+    assert_eq!(rows(&pool).await.len(), 2, "one SMS + one push");
+    assert_eq!(sms.attempts(), 2, "each sent once");
+}
+
+// Crash between insert and first send: the PENDING row is picked up by the
+// retry worker once its next_retry_at comes, instead of being lost forever.
+#[sqlx::test]
+async fn pending_row_left_by_a_crash_is_sent_by_retry_due(pool: PgPool) {
+    let customer = insert_customer(&pool, "01012121212").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    let payment = insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-N-CRASH",
+        PaymentStatus::Completed,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO notifications (payment_id, account_id, channel, recipient, message, status, next_retry_at)
+         VALUES ($1, $2, $3, '01012121212', 'PayLink: payment PAY-N-CRASH completed.', $4, $5)",
+    )
+    .bind(payment)
+    .bind(customer)
+    .bind(Channel::Sms)
+    .bind(NotificationStatus::Pending)
+    .bind(start_time() + RETRY_AFTER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sms = FakeSms::default();
+    let clock = FixedClock::at(start_time());
+    let notifier = subscriber(&pool, &sms, &clock);
+
+    assert_eq!(notifier.retry_due().await.unwrap(), 0, "not due yet");
+    clock.advance(RETRY_AFTER);
+    assert_eq!(notifier.retry_due().await.unwrap(), 1);
+    let rows = rows(&pool).await;
+    assert_eq!(rows[0].1, NotificationStatus::Sent);
+    assert_eq!(rows[0].2, 0, "that was the first attempt, not a retry");
+    assert_eq!(sms.attempts(), 1);
+}
+
+// New rows carry a retry time from the start, so a crash before the first
+// send still leaves them due: the provider sees next_retry_at already set.
+struct ProbeSms(
+    PgPool,
+    std::sync::Mutex<Vec<Option<chrono::DateTime<chrono::Utc>>>>,
+);
+
+#[async_trait::async_trait]
+impl paylink::notifications::SmsClient for ProbeSms {
+    async fn send(
+        &self,
+        _to: &str,
+        channel: Channel,
+        _message: &str,
+    ) -> Result<(), paylink::notifications::SendError> {
+        let next: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT next_retry_at FROM notifications WHERE channel = $1")
+                .bind(channel)
+                .fetch_one(&self.0)
+                .await
+                .unwrap();
+        self.1.lock().unwrap().push(next);
+        Ok(())
+    }
+}
+
+#[sqlx::test]
+async fn new_rows_are_due_for_retry_before_the_first_send(pool: PgPool) {
+    let customer = insert_customer(&pool, "01013131313").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    let payment = insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-N-DUE",
+        PaymentStatus::Completed,
+    )
+    .await;
+    let probe = Arc::new(ProbeSms(pool.clone(), Default::default()));
+    let notifier = NotificationSubscriber::new(
+        pool.clone(),
+        probe.clone(),
+        Arc::new(FixedClock::at(start_time())),
+    );
+    notifier
+        .on_event(&event(
+            payment,
+            customer,
+            "PAY-N-DUE",
+            PaymentStatus::Completed,
+        ))
+        .await
+        .unwrap();
+
+    let seen = probe.1.lock().unwrap().clone();
+    assert_eq!(seen, vec![Some(start_time() + RETRY_AFTER); 2]);
+    // After a successful send nothing is scheduled any more.
+    let next: Vec<Option<chrono::DateTime<chrono::Utc>>> =
+        sqlx::query_scalar("SELECT next_retry_at FROM notifications")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(next, vec![None, None]);
 }

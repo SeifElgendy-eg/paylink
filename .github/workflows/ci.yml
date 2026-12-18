@@ -196,6 +196,15 @@ jobs:
           set -a; source .env; set +a
           scripts/wait-for-health.sh
 
+      # A mock that crashes on start must fail CI, not hide behind a healthy app.
+      - name: Mock health
+        run: |
+          for port in 9001 9002 9003 9004; do
+            curl -fsS --retry 10 --retry-delay 1 --retry-all-errors "http://localhost:$port/health" \
+              || { docker compose logs --tail 50; exit 1; }
+            echo " <- mock on $port"
+          done
+
       - name: Stop stack
         if: always()
         run: docker compose down -v

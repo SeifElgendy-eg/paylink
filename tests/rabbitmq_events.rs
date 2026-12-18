@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use paylink::payment_processing::PaymentStatus;
 use paylink::shared::events::{
-    EventPublisher, EventSubscriber, PaymentEvent, RabbitMqPublisher, consume,
+    EventPublisher, EventSubscriber, PaymentEvent, RabbitMqPublisher, SubscriberError, consume,
+    declare_queue,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,8 +18,9 @@ struct Recorder(Mutex<Vec<PaymentEvent>>);
 
 #[async_trait]
 impl EventSubscriber for Recorder {
-    async fn on_event(&self, event: &PaymentEvent) {
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
         self.0.lock().unwrap().push(event.clone());
+        Ok(())
     }
 }
 
@@ -31,7 +33,7 @@ async fn published_event_reaches_the_subscriber() {
     let recorder = Arc::new(Recorder::default());
     let queue = format!("test.{}", Uuid::new_v4());
     let (consumer_url, subscriber) = (url.clone(), recorder.clone());
-    tokio::spawn(async move { consume(&consumer_url, &queue, subscriber).await });
+    tokio::spawn(async move { consume(&consumer_url, &queue, true, subscriber).await });
 
     let event = PaymentEvent {
         payment_id: Uuid::new_v4(),
@@ -39,6 +41,9 @@ async fn published_event_reaches_the_subscriber() {
         customer_account_id: Uuid::new_v4(),
         status: PaymentStatus::Completed,
         reason: None,
+        bill_amount: paylink::shared::money::dec!(350.00),
+        service_fee: paylink::shared::money::dec!(2.50),
+        total_amount: paylink::shared::money::dec!(352.50),
         occurred_at: Utc::now(),
     };
     let publisher = RabbitMqPublisher::new(url);
@@ -48,8 +53,10 @@ async fn published_event_reaches_the_subscriber() {
         loop {
             publisher.publish(event.clone()).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Some(first) = recorder.0.lock().unwrap().first().cloned() {
-                return first;
+            // The exchange is fanout: parallel tests' events arrive here too.
+            let seen = recorder.0.lock().unwrap().clone();
+            if let Some(ours) = seen.into_iter().find(|e| e.payment_id == event.payment_id) {
+                return ours;
             }
         }
     })
@@ -88,7 +95,12 @@ async fn event_over_rabbitmq_creates_notifications(pool: sqlx::PgPool) {
         Arc::new(sms.clone()),
         Arc::new(FixedClock::at(start_time())),
     ));
-    spawn_workers(subscriber, url.clone(), &format!("test.{}", Uuid::new_v4()));
+    spawn_workers(
+        subscriber,
+        url.clone(),
+        &format!("test.{}", Uuid::new_v4()),
+        true,
+    );
 
     let publisher = RabbitMqPublisher::new(url);
     let event = event(payment, customer, "PAY-MQ-2", PaymentStatus::Completed);
@@ -110,6 +122,103 @@ async fn event_over_rabbitmq_creates_notifications(pool: sqlx::PgPool) {
     })
     .await
     .expect("notifications within 10 s");
-    assert!(rows >= 2, "SMS + push");
-    assert!(sms.attempts() >= 2);
+    assert!(rows >= 1);
+    // The event may have been published (and delivered) several times above;
+    // give in-flight copies a moment, then expect exactly one SMS + one push.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE payment_id = $1")
+        .bind(payment)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2, "SMS + push, no duplicates");
+    assert_eq!(sms.attempts(), 2);
+}
+
+/// Fails the first `fail_times` deliveries of ITS event (like a database
+/// outage), then succeeds. Other tests' events (fanout exchange) are ignored.
+struct Flaky {
+    payment_id: Uuid,
+    fail_times: usize,
+    calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl EventSubscriber for Flaky {
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
+        if event.payment_id != self.payment_id {
+            return Ok(());
+        }
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls <= self.fail_times {
+            Err(SubscriberError("database down".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn sample_event(payment_id: Uuid) -> PaymentEvent {
+    PaymentEvent {
+        payment_id,
+        reference: "PAY-MQ-RETRY".into(),
+        customer_account_id: Uuid::new_v4(),
+        status: PaymentStatus::Failed,
+        reason: None,
+        bill_amount: paylink::shared::money::dec!(10.00),
+        service_fee: paylink::shared::money::dec!(0.00),
+        total_amount: paylink::shared::money::dec!(10.00),
+        occurred_at: Utc::now(),
+    }
+}
+
+/// Publishes ONE event to a fresh auto-delete queue and returns the call count
+/// once it has stopped changing.
+async fn deliveries_until_settled(url: String, subscriber: Arc<Flaky>, expected: usize) -> usize {
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap(); // bound before we publish
+    RabbitMqPublisher::new(url.clone())
+        .publish(sample_event(subscriber.payment_id))
+        .await;
+    let consumer = subscriber.clone();
+    tokio::spawn(async move { consume(&url, &queue, true, consumer).await });
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while *subscriber.calls.lock().unwrap() < expected {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1000)).await; // no extra deliveries
+    *subscriber.calls.lock().unwrap()
+}
+
+// A failure is nacked and requeued, so the event is handled once things recover.
+#[tokio::test]
+async fn failed_delivery_is_requeued_and_handled_later() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let flaky = Arc::new(Flaky {
+        payment_id: Uuid::new_v4(),
+        fail_times: 1,
+        calls: Mutex::new(0),
+    });
+    assert_eq!(deliveries_until_settled(url, flaky, 2).await, 2);
+}
+
+// A message that always fails is given up after 3 redeliveries (4 tries), not looped forever.
+#[tokio::test]
+async fn always_failing_message_stops_after_three_redeliveries() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let broken = Arc::new(Flaky {
+        payment_id: Uuid::new_v4(),
+        fail_times: usize::MAX,
+        calls: Mutex::new(0),
+    });
+    assert_eq!(deliveries_until_settled(url, broken, 4).await, 4);
 }

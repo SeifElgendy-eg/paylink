@@ -27,11 +27,20 @@ pub struct ElectroCoV2 {
 
 impl ElectroCoV2 {
     pub fn new(base_url: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self::with_timeout(base_url, secret, BILLER_TIMEOUT)
+    }
+
+    /// Like `new` with another timeout (tests use a short one).
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        secret: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             secret: secret.into(),
             http: reqwest::Client::builder()
-                .timeout(BILLER_TIMEOUT)
+                .timeout(timeout)
                 .build()
                 .expect("HTTP client"),
         }
@@ -94,7 +103,14 @@ fn unexpected(http_status: u16, body: &Value) -> BillerError {
 
 /// EGP -> whole piasters. Refuses an amount with a fraction of a piaster.
 pub fn to_piasters(amount: Money) -> Result<i64, BillerError> {
-    let piasters = amount * Decimal::ONE_HUNDRED;
+    if amount <= Decimal::ZERO {
+        return Err(BillerError::BadResponse(format!(
+            "{amount} EGP: amount must be greater than zero"
+        )));
+    }
+    let piasters = amount
+        .checked_mul(Decimal::ONE_HUNDRED)
+        .ok_or_else(|| BillerError::BadResponse(format!("{amount} EGP is out of range")))?;
     if !piasters.fract().is_zero() {
         // BadResponse is the closest variant: the request can't be expressed in v2.
         return Err(BillerError::BadResponse(format!(
@@ -120,18 +136,25 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// The catalog's `meter_number` (v1 name); an error instead of sending null.
+fn meter_number(fields: &Value) -> Result<&str, BillerError> {
+    fields["meter_number"]
+        .as_str()
+        .ok_or_else(|| BillerError::BadResponse("meter_number is missing or not text".into()))
+}
+
 /// v2 pay body from PayLink's request (catalog fields keep their v1 names).
 pub fn pay_body(request: &PaymentRequest) -> Result<Value, BillerError> {
     Ok(json!({
         "paymentRef": request.reference,
-        "meterId": request.fields["meter_number"],
+        "meterId": meter_number(&request.fields)?,
         "amountPiasters": to_piasters(request.bill_amount)?,
     }))
 }
 
 /// v2 inquiry body from the customer's catalog fields.
-pub fn inquiry_body(fields: &Value) -> Value {
-    json!({ "meterId": fields["meter_number"] })
+pub fn inquiry_body(fields: &Value) -> Result<Value, BillerError> {
+    Ok(json!({ "meterId": meter_number(fields)? }))
 }
 
 fn text(body: &Value, key: &str) -> Option<String> {
@@ -174,6 +197,11 @@ pub fn parse_quote(http_status: u16, body: &Value) -> Result<BillQuote, BillerEr
             bill_amount: from_piasters(piasters),
             customer_name: text(body, "customerName"),
         }),
+        (422, _) => Err(BillerError::BadResponse(format!(
+            "{} {}",
+            text(body, "errorCode").unwrap_or_default(),
+            text(body, "errorMessage").unwrap_or_default()
+        ))),
         _ => Err(unexpected(http_status, body)),
     }
 }
@@ -181,7 +209,7 @@ pub fn parse_quote(http_status: u16, body: &Value) -> Result<BillQuote, BillerEr
 #[async_trait]
 impl BillerAdapter for ElectroCoV2 {
     async fn inquire(&self, fields: &Value) -> Result<BillQuote, BillerError> {
-        let (status, body) = self.post("/v2/inquiry", &inquiry_body(fields)).await?;
+        let (status, body) = self.post("/v2/inquiry", &inquiry_body(fields)?).await?;
         parse_quote(status, &body)
     }
 
@@ -202,7 +230,7 @@ impl BillerAdapter for ElectroCoV2 {
 mod tests {
     use super::*;
     use crate::biller_integration::BillerOutcome;
-    use crate::shared::money::dec;
+    use crate::shared::money::{Decimal, dec};
     use axum::body::Bytes;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
@@ -241,6 +269,26 @@ mod tests {
         assert_eq!(from_piasters(5).to_string(), "0.05");
     }
 
+    #[test]
+    fn zero_or_negative_amounts_are_refused() {
+        assert!(to_piasters(dec!(0)).is_err());
+        assert!(to_piasters(dec!(-1.00)).is_err());
+    }
+
+    #[test]
+    fn an_amount_too_big_for_piasters_is_an_error_not_a_panic() {
+        assert!(to_piasters(Decimal::MAX).is_err());
+    }
+
+    #[test]
+    fn missing_meter_number_is_an_error_not_null() {
+        let mut no_meter = request();
+        no_meter.fields = json!({});
+        assert!(pay_body(&no_meter).is_err());
+        assert!(inquiry_body(&json!({})).is_err());
+        assert!(inquiry_body(&json!({"meter_number": 12345678})).is_err());
+    }
+
     // ------------------------------------------------ signature
 
     // Vectors from: printf '<body>' | openssl dgst -sha256 -hmac dev-secret
@@ -269,7 +317,7 @@ mod tests {
     #[test]
     fn inquiry_body_renames_meter_number() {
         assert_eq!(
-            inquiry_body(&json!({"meter_number": "12345678"})),
+            inquiry_body(&json!({"meter_number": "12345678"})).unwrap(),
             json!({"meterId": "12345678"})
         );
     }
@@ -324,6 +372,16 @@ mod tests {
         assert_eq!(quote.customer_name.as_deref(), Some("Ahmed Ali"));
     }
 
+    // Contract: a refused inquiry is BadResponse("<code> <message>").
+    #[test]
+    fn refused_inquiry_is_bad_response_with_code_and_message() {
+        let body = json!({"errorCode": "E100", "errorMessage": "Meter not found"});
+        match parse_quote(422, &body) {
+            Err(BillerError::BadResponse(text)) => assert_eq!(text, "E100 Meter not found"),
+            other => panic!("expected BadResponse, got {other:?}"),
+        }
+    }
+
     // ------------------------------------------------ over HTTP
 
     /// A fake ElectroCo v2 that only answers PAID when the signature matches.
@@ -364,6 +422,24 @@ mod tests {
         assert!(matches!(
             adapter.pay(&request()).await,
             Err(BillerError::BadResponse(_))
+        ));
+    }
+
+    // Hard case #2 shape: a biller that never answers -> Timeout (Unknown).
+    #[tokio::test]
+    async fn a_biller_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket); // accept, never reply
+            }
+        });
+        let adapter = ElectroCoV2::with_timeout(url, SECRET, std::time::Duration::from_millis(50));
+        assert!(matches!(
+            adapter.pay(&request()).await,
+            Err(BillerError::Timeout)
         ));
     }
 

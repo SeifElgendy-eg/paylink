@@ -267,3 +267,100 @@ async fn resolve_needs_a_reason(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+// A file only reconciles its own biller's payments.
+#[sqlx::test]
+async fn payments_of_another_biller_are_not_matched(pool: PgPool) {
+    let support = insert_support(&pool, "01000000009").await;
+    let customer = insert_customer(&pool, "01000000010").await;
+    insert_biller_service(&pool, "ELECTROCO").await;
+    let (_, aqua_service) = insert_biller_service(&pool, "AQUACO").await;
+    insert_payment(
+        &pool,
+        customer,
+        aqua_service,
+        "PAY-R-1",
+        PaymentStatus::Completed,
+    )
+    .await;
+
+    let file = "reference,amount,status,settled_at\nPAY-R-1,350.00,SETTLED,2026-12-18T21:00:00Z\n";
+    let (status, report) = call(
+        &pool,
+        Method::POST,
+        "/reconciliation/run",
+        Some(support),
+        Some(run_body(file)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["total_matched"], 0);
+    let d = &report["discrepancies"][0];
+    assert_eq!(d["paylink_status"], "MISSING");
+    assert_eq!(d["payment_id"], Value::Null);
+}
+
+#[sqlx::test]
+async fn running_the_same_file_twice_is_409(pool: PgPool) {
+    let support = insert_support(&pool, "01000000011").await;
+    insert_biller_service(&pool, "ELECTROCO").await;
+    let (first, _) = call(
+        &pool,
+        Method::POST,
+        "/reconciliation/run",
+        Some(support),
+        Some(run_body(FILE)),
+    )
+    .await;
+    assert_eq!(first, StatusCode::OK);
+    let (second, _) = call(
+        &pool,
+        Method::POST,
+        "/reconciliation/run",
+        Some(support),
+        Some(run_body(FILE)),
+    )
+    .await;
+    assert_eq!(second, StatusCode::CONFLICT);
+    let reports: i64 = sqlx::query_scalar("SELECT count(*) FROM reconciliation_reports")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reports, 1);
+}
+
+#[sqlx::test]
+async fn too_long_source_file_or_reference_is_400(pool: PgPool) {
+    let support = insert_support(&pool, "01000000012").await;
+    insert_biller_service(&pool, "ELECTROCO").await;
+    let mut body = run_body(FILE);
+    body["source_file"] = json!("f".repeat(256));
+    let (status, err) = call(
+        &pool,
+        Method::POST,
+        "/reconciliation/run",
+        Some(support),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        err["error"].as_str().unwrap().contains("source_file"),
+        "{err}"
+    );
+
+    let file = format!(
+        "reference,amount,status,settled_at\n{},1.00,SETTLED,2026-12-18T21:00:00Z\n",
+        "R".repeat(101)
+    );
+    let (status, err) = call(
+        &pool,
+        Method::POST,
+        "/reconciliation/run",
+        Some(support),
+        Some(run_body(&file)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(err["error"].as_str().unwrap().contains("line 2"), "{err}");
+}
