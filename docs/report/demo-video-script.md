@@ -18,7 +18,7 @@ deploying** (6:15).
 | 2:45–4:00 | Inquiry + pay a bill → Completed; the payment's timeline (`GET /payments/{reference}`) | T3 |
 | 4:00–5:15 | Hard cases live: duplicate request, ElectroCo timeout → Unknown, AquaCo refusal → Failed → Refunded | T3 |
 | 5:15–6:15 | SMS outage → payment still completes, retries → undelivered; reconciliation mismatch report | T4 |
-| 6:15–7:15 | CI green, coverage 90.36%, load test result, CD deploy + rollback run, ElectroCo v2 diff | T4 |
+| 6:15–7:15 | CI green, coverage (92.33% of domain lines on main after #39), load test result, CD deploy + rollback run, ElectroCo v2 diff | T4 |
 | 7:15–8:00 | What we learned / AI usage, closing | All |
 
 ## Commands (fish shell)
@@ -112,5 +112,5 @@ gh workflow run "CD (local deploy)" --ref main; and sleep 5; and gh run watch (g
 ```
 
 Then show the rollback run (`docs/report/rollback.md`), the CI coverage
-summary (90.36%), `docs/report/load-test.md`, and the v2 diff:
+summary (92.33% lines on run 50406980778), `docs/report/load-test.md`, and the v2 diff:
 `git diff --stat ae89f66^1 ae89f66` (PR #12 changed only `src/biller_integration/`, the crate list in `Cargo.toml` / `Cargo.lock` and the progress file).
