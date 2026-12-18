@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
 use crate::shared::clock::Clock;
-use crate::shared::events::{EventSubscriber, PaymentEvent, SubscriberError, consume};
+use crate::shared::events::{EventSubscriber, PaymentEvent, RETRY_BASE, SubscriberError, consume};
 
 /// Retries after the first attempt, before a notification is UNDELIVERED (FR-23).
 pub const MAX_RETRIES: i16 = 3;
@@ -318,7 +318,7 @@ pub fn spawn_workers(
     let consumer = subscriber.clone();
     tokio::spawn(async move {
         loop {
-            match consume(&amqp_url, &queue, auto_delete, consumer.clone()).await {
+            match consume(&amqp_url, &queue, auto_delete, RETRY_BASE, consumer.clone()).await {
                 Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
                 Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
             }

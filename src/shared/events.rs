@@ -165,8 +165,16 @@ pub fn decode(body: &[u8]) -> Option<PaymentEvent> {
         .ok()
 }
 
-/// Redeliveries of a failing message before it is acked (dropped) and logged.
+/// Retries of a failing event before it is acked (dropped) and logged.
 pub const MAX_REDELIVERIES: u32 = 3;
+
+/// Production base delay: retries wait 2, 4 and 8 seconds.
+pub const RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Wait before retry number `attempt` (1-based): 2, 4, 8 × `base`.
+pub fn retry_delay(attempt: u32, base: std::time::Duration) -> std::time::Duration {
+    base * 2u32.pow(attempt)
+}
 
 /// Declares `queue` and binds it to the exchange. Durable for production;
 /// `auto_delete` (tests) makes a throwaway queue that goes with its consumer.
@@ -210,17 +218,21 @@ pub async fn declare_queue(
 }
 
 /// Binds `queue` to the exchange and hands every event to `subscriber`.
-/// On a subscriber error the event is nacked and requeued; after
-/// `MAX_REDELIVERIES` it is acked and logged so it can't loop forever.
+/// On a subscriber error the event stays unacked and is retried after
+/// 2, 4 and 8 × `retry_base`; after `MAX_REDELIVERIES` retries it is acked and
+/// logged so it can't loop forever. Retrying here (not nack + requeue) keeps
+/// the count right when several consumers share the queue, and a crash while
+/// waiting still gives the unacked event back to RabbitMQ.
 /// Runs until the connection drops; the caller restarts it.
 pub async fn consume(
     amqp_url: &str,
     queue: &str,
     auto_delete: bool,
+    retry_base: std::time::Duration,
     subscriber: Arc<dyn EventSubscriber>,
 ) -> Result<(), lapin::Error> {
     use futures_lite::StreamExt;
-    use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions};
+    use lapin::options::{BasicAckOptions, BasicConsumeOptions};
     use lapin::types::FieldTable;
 
     let (_connection, channel) = open(amqp_url).await?;
@@ -233,38 +245,21 @@ pub async fn consume(
             FieldTable::default(),
         )
         .await?;
-    // Failures per message body. shortcut: in memory, so a restart resets the
-    // count (still bounded); fine for one consumer per queue.
-    let mut failures: std::collections::HashMap<Vec<u8>, u32> = Default::default();
     while let Some(delivery) = deliveries.next().await {
         let delivery = delivery?;
-        let Some(event) = decode(&delivery.data) else {
-            delivery.ack(BasicAckOptions::default()).await?;
-            continue;
-        };
-        match subscriber.on_event(&event).await {
-            Ok(()) => {
-                failures.remove(&delivery.data);
-                delivery.ack(BasicAckOptions::default()).await?;
-            }
-            Err(e) => {
-                let count = failures.entry(delivery.data.clone()).or_default();
-                *count += 1;
-                if *count > MAX_REDELIVERIES {
-                    tracing::error!(payment_id = %event.payment_id, "giving up on event after {MAX_REDELIVERIES} redeliveries: {e}");
-                    failures.remove(&delivery.data);
-                    delivery.ack(BasicAckOptions::default()).await?;
-                } else {
-                    tracing::warn!(payment_id = %event.payment_id, attempt = *count, "requeueing event: {e}");
-                    delivery
-                        .nack(BasicNackOptions {
-                            requeue: true,
-                            ..Default::default()
-                        })
-                        .await?;
+        if let Some(event) = decode(&delivery.data) {
+            let mut attempt = 0;
+            while let Err(e) = subscriber.on_event(&event).await {
+                if attempt == MAX_REDELIVERIES {
+                    tracing::error!(payment_id = %event.payment_id, "giving up on event after {MAX_REDELIVERIES} retries: {e}");
+                    break;
                 }
+                attempt += 1;
+                tracing::warn!(payment_id = %event.payment_id, attempt, "retrying event: {e}");
+                tokio::time::sleep(retry_delay(attempt, retry_base)).await;
             }
         }
+        delivery.ack(BasicAckOptions::default()).await?;
     }
     Ok(())
 }
