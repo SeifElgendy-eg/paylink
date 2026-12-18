@@ -6,6 +6,7 @@
 //! folder + configuration. Nothing biller-specific may leak outside it.
 //! Contracts for the mock billers: docs/contracts/mock-billers.md
 
+pub mod aquaco;
 pub mod electroco_v1;
 pub mod electroco_v2;
 pub mod routes;
