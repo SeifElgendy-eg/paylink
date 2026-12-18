@@ -470,3 +470,61 @@ async fn parallel_consumers_never_double_send(pool: sqlx::PgPool) {
     assert_eq!(rows, 2, "one SMS row + one push row");
     assert_eq!(sms.attempts(), 2, "each sent once");
 }
+
+/// Messages in `queue`, or None if it doesn't exist (a passive declare of a
+/// missing queue closes the channel, so each check uses its own connection).
+async fn try_queued(url: &str, queue: &str) -> Option<u32> {
+    let connection = lapin::Connection::connect(url, lapin::ConnectionProperties::default())
+        .await
+        .ok()?;
+    let channel = connection.create_channel().await.ok()?;
+    channel
+        .queue_declare(
+            queue.into(),
+            lapin::options::QueueDeclareOptions {
+                passive: true,
+                ..Default::default()
+            },
+            lapin::types::FieldTable::default(),
+        )
+        .await
+        .ok()
+        .map(|q| q.message_count())
+}
+
+// The publisher declares and binds the subscriber queues itself, so an event
+// the broker confirmed has a queue to land in even if no consumer has run
+// since a broker restart (production: NOTIFICATION_QUEUE).
+#[tokio::test]
+async fn publisher_declares_the_subscriber_queue_before_sending() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let queue = format!("test.publisher.{}", Uuid::new_v4());
+    assert_eq!(try_queued(&url, &queue).await, None, "no queue yet");
+
+    RabbitMqPublisher::with_queues(url.clone(), vec![queue.clone()])
+        .publish(sample_event(Uuid::new_v4()))
+        .await;
+    let waiting = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(n @ 1..) = try_queued(&url, &queue).await {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+
+    // The queue is durable: remove it whatever happened.
+    let connection = lapin::Connection::connect(&url, lapin::ConnectionProperties::default())
+        .await
+        .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    channel
+        .queue_delete(queue.as_str().into(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(waiting.expect("event kept in the declared queue"), 1);
+}
