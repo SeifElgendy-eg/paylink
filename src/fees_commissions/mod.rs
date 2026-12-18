@@ -52,11 +52,23 @@ pub struct FixedFee {
     pub fee: Money,
 }
 
+impl FixedFee {
+    pub fn new(fee: Money) -> Self {
+        Self { fee }
+    }
+}
+
 /// Mobile top-up: a share of the bill, never below `min_fee`.
 #[derive(Debug, Clone)]
 pub struct PercentageFee {
     pub rate: Money,
     pub min_fee: Money,
+}
+
+impl PercentageFee {
+    pub fn new(rate: Money, min_fee: Money) -> Self {
+        Self { rate, min_fee }
+    }
 }
 
 /// Internet: `below` up to and including `threshold`, `above` over it.
@@ -65,6 +77,16 @@ pub struct TieredFee {
     pub threshold: Money,
     pub below: Money,
     pub above: Money,
+}
+
+impl TieredFee {
+    pub fn new(below: Money, threshold: Money, above: Money) -> Self {
+        Self {
+            threshold,
+            below,
+            above,
+        }
+    }
 }
 
 /// A biller's promotion is running: no fee (FR-16).
