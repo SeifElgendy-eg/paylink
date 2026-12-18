@@ -1,5 +1,10 @@
 use paylink::app::{AppState, build_router};
+use paylink::notifications::{
+    HttpSmsClient, NOTIFICATION_QUEUE, NotificationSubscriber, spawn_workers,
+};
+use paylink::shared::clock::SystemClock;
 use paylink::shared::config::Config;
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
@@ -21,6 +26,20 @@ async fn main() {
         .run(&state.db)
         .await
         .expect("database migrations failed");
+
+    // Track 4: notification workers (RabbitMQ consumer + retry loop).
+    // Without AMQP_URL (plain `cargo run`) the API still starts, just without them.
+    match std::env::var("AMQP_URL") {
+        Ok(url) => {
+            let notifier = NotificationSubscriber::new(
+                state.db.clone(),
+                Arc::new(HttpSmsClient::from_env()),
+                Arc::new(SystemClock),
+            );
+            spawn_workers(Arc::new(notifier), url, NOTIFICATION_QUEUE);
+        }
+        Err(_) => tracing::warn!("AMQP_URL not set: notification workers not started"),
+    }
 
     let app = build_router(state);
 
