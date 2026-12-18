@@ -279,3 +279,70 @@ async fn retries_back_off_2_4_8_times_the_base_delay() {
         );
     }
 }
+
+/// Forwards every connection on `listener` to the real broker at `upstream`.
+async fn proxy(listener: tokio::net::TcpListener, upstream: String) {
+    while let Ok((mut inbound, _)) = listener.accept().await {
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            if let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            }
+        });
+    }
+}
+
+// Broker unreachable when the payment publishes; it comes back; the event
+// still arrives (kept in the publisher's queue and retried, not dropped).
+#[tokio::test]
+async fn event_published_while_broker_is_down_arrives_when_it_is_back() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let real = reqwest::Url::parse(&url).unwrap();
+    let upstream = format!(
+        "{}:{}",
+        real.host_str().unwrap(),
+        real.port().unwrap_or(5672)
+    );
+    // A free port with nothing listening on it = broker unreachable.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut down = real.clone();
+    down.set_host(Some("127.0.0.1")).unwrap();
+    down.set_port(Some(port)).unwrap();
+
+    let recorder = Arc::new(Recorder::default());
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    let (consumer_url, subscriber) = (url.clone(), recorder.clone());
+    tokio::spawn(async move { consume(&consumer_url, &queue, true, FAST_RETRY, subscriber).await });
+
+    let event = sample_event(Uuid::new_v4());
+    RabbitMqPublisher::new(down.to_string())
+        .publish(event.clone())
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // first sends fail
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tokio::spawn(proxy(listener, upstream)); // broker is back
+
+    let arrived = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let seen = recorder.0.lock().unwrap().clone();
+            if let Some(ours) = seen.into_iter().find(|e| e.payment_id == event.payment_id) {
+                return ours;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("event delivered after the broker came back");
+    assert_eq!(arrived, event);
+}
