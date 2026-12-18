@@ -120,7 +120,7 @@ No file in payments, wallet, fees, fraud, catalog, notifications, reconciliation
 
 Every pull request runs formatting, clippy with warnings as errors, and the full test suite against Postgres, plus coverage. A second job builds every Docker image and starts the whole stack (app, Postgres, RabbitMQ, the mock billers and the SMS mock) to check that `/health` answers. Pull requests that only change docs skip the build. When something merges to `main`, the CD workflow builds the images, deploys them locally and runs a health check. If it passes, the image becomes the new `stable`; if it fails, it rolls back to the previous one. There's a manual switch to fake a bad release so we can show the rollback in the demo. Running everything locally takes two commands: copy `.env.example` to `.env`, then `docker compose up`.
 
-We haven't run the load test yet. It only became possible once `POST /payments` existed, which was late, so we're not claiming the 100 payments a second number.
+We ran the load test on one laptop (details in `docs/report/load-test.md`). We sent 6,000 ElectroCo payments at a steady 100 a second for 60 seconds, spread over 1,300 customers so the fraud limits didn't get in the way. All 6,000 came back Completed, with a median of 13 ms and 99% under 17 ms. The app didn't restart, there were no pool errors in the logs, and afterwards no wallet had a negative balance, no payment was charged twice and no finished payment still had money held. The mocks answer instantly and everything ran on the same machine, so a slow real biller would be a harder test.
 
 For hosting we compared our local setup with two cloud options (full numbers and sources in `docs/report/deployment-comparison.md`):
 
