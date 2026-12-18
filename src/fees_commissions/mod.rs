@@ -152,18 +152,16 @@ impl FeeRule {
             })
         };
         Ok(match self.fee_type {
-            FeeType::Fixed => Box::new(FixedFee {
-                fee: need(self.fixed_amount, "fixed_amount")?,
-            }),
-            FeeType::Percentage => Box::new(PercentageFee {
-                rate: need(self.percentage_rate, "percentage_rate")?,
-                min_fee: need(self.min_fee, "min_fee")?,
-            }),
-            FeeType::Tiered => Box::new(TieredFee {
-                threshold: need(self.tier_threshold, "tier_threshold")?,
-                below: need(self.fixed_amount, "fixed_amount")?,
-                above: need(self.tier_above_fee, "tier_above_fee")?,
-            }),
+            FeeType::Fixed => Box::new(FixedFee::new(need(self.fixed_amount, "fixed_amount")?)),
+            FeeType::Percentage => Box::new(PercentageFee::new(
+                need(self.percentage_rate, "percentage_rate")?,
+                need(self.min_fee, "min_fee")?,
+            )),
+            FeeType::Tiered => Box::new(TieredFee::new(
+                need(self.fixed_amount, "fixed_amount")?,
+                need(self.tier_threshold, "tier_threshold")?,
+                need(self.tier_above_fee, "tier_above_fee")?,
+            )),
         })
     }
 }
