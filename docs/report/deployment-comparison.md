@@ -1,6 +1,6 @@
 # Deployment Comparison: local vs. 2 cloud options
 
-**Author:** Shade (Track 4) · Prices checked 18 Dec 2026, USD, before tax.
+**Author:** Seif Eldin Elgendy (Track 4) · Prices checked 18 Dec 2026, USD, before tax.
 
 ## What has to run
 

@@ -98,11 +98,23 @@ The database tests run against a real PostgreSQL in CI, with a fresh database fo
 
 The best lesson from testing came near the end. The payment engine's unit tests used a fake wallet and they all passed. The moment we plugged in the real wallet behind `POST /payments`, every single payment failed. The code was writing the money hold before the payment row existed, and the real database's foreign key rejected it. The fake wallet obviously didn't care. Our end-to-end test caught it, and the fix was moving two lines inside the same transaction. We wouldn't have found it with unit tests alone.
 
-CI measures line coverage with `cargo-llvm-cov` on every run and warns below 70%. We haven't switched the warning into a hard failure yet.
+CI measures coverage with `cargo-llvm-cov` on every run. On `main` (run 50390007651) domain code is at 90.36% line coverage, 87.83% of regions and 86.15% of functions, against a target of 70%. That number leaves out the parts that are only wiring (`main.rs`, `app.rs`, the `routes.rs` files, config and test helpers). We're now turning on the hard gate, so a pull request that drops below 70% fails instead of just getting a warning.
 
 ## 8. Change request: ElectroCo API v2
 
-Halfway through, ElectroCo "released" v2 of its API: fields were renamed, amounts switched from pounds to piasters, and every request now has to carry an HMAC signature. We wrote the v2 tests first, then added `electroco_v2.rs` and a single line in the adapter factory. Moving a biller from v1 to v2 is just changing its `adapter_key` in the database. The pull request for it (#12) didn't touch anything outside the biller module, the mock and the crate list, which is exactly what NFR-4 asks for. NetCo later went the same way for a completely new biller.
+Halfway through, ElectroCo "released" v2 of its API: fields were renamed, amounts switched from pounds to piasters, and every request now has to carry an HMAC signature. We wrote the v2 tests first (`c8cba61`, red), then the adapter (`ffe2738`, green). Moving a biller from v1 to v2 is just changing its `adapter_key` in the database.
+
+Pull request #12 (merge commit `ae89f66`) changed exactly these files, from `git diff --stat ae89f66^1 ae89f66`:
+
+| File | What changed |
+|---|---|
+| `src/biller_integration/electroco_v2.rs` | new file: field mapping, pounds to piasters, HMAC signing, 10-second timeout, and its tests (378 lines) |
+| `src/biller_integration/mod.rs` | one line, `pub mod electroco_v2;` |
+| `Cargo.toml` | `reqwest` without default features, plus `hmac`, `sha2` and `hex` for the signature |
+| `Cargo.lock` | the lock entries for those crates |
+| `docs/progress/track-4-events-devops.md` | our progress notes, not code |
+
+No file in payments, wallet, fees, fraud, catalog, notifications, reconciliation or `shared` changed, and no migration changed. The v2 arm in `BillerFactory::for_key` came a little later in Track 3's factory commit (`ef4cf2a`), which also only touched `src/biller_integration/mod.rs`. The v2 endpoints of the ElectroCo mock were already in `mock_billers/electroco/` from the earlier mock billers PR. That is what NFR-4 asks for. NetCo later went the same way for a completely new biller: one adapter file, one factory line, its mock and a seed row.
 
 ## 9. DevOps and deployment
 
@@ -124,6 +136,17 @@ If we had to put PayLink online tomorrow we'd go with Render and CloudAMQP, sinc
 
 Each of us worked with an AI assistant (Claude, Gemini, or DeepSeek through OpenCode). To stop four assistants from pulling in four directions, we wrote one shared master prompt, `AGENTS.md`, listing the rules that can't be broken: money is always a decimal type, balances are never stored, wallet changes lock the row, everything gets audited, and so on. Every prompt that shaped the code is logged in our track files and collected in `docs/prompt-log.md`.
 
+The log has 66 entries in total, 15 from Phase 1 and 51 from Phase 2. In 41 of them we fixed or rejected what the AI first gave us (34 of those are from Phase 2, well over the 5 the brief asks for), and 9 contain an outright rejection. Split by tool:
+
+| Tool and model | Entries | Fixed or rejected |
+|---|---|---|
+| Claude Opus 5.5 (Claude and Claude Code) | 40 | 28 |
+| Gemini | 19 | 8 |
+| DeepSeek V4.1 Flash through OpenCode | 7 | 5 |
+| Total | 66 | 41 |
+
+The share of fixes is higher for Claude, probably because most of the review and bug-fix prompts went through it, and a review prompt exists to find problems. It doesn't mean the other tools were better. A lot of the "accepted" Gemini rows are diagrams and requirements from Phase 1, where we checked the output against the brief and it was right first time.
+
 The AI was most useful for writing edge-case tests quickly (200.00 against 200.01, 4.99 against 5.00), for boilerplate in the adapters and mock billers, and for reviewing pull requests against the master prompt. It was also wrong often enough that we learned to check everything. A few examples of suggestions we rejected or fixed:
 
 1. It turned a fee rule with a missing value into a fee of zero. We made that an error instead, because a typo in the admin panel shouldn't give people free payments.
@@ -133,14 +156,24 @@ The AI was most useful for writing edge-case tests quickly (200.00 against 200.0
 5. An early design published payment events inside the open transaction. The notification worker drops events for payments it can't find yet, so the SMS would have been lost. We made "publish after commit" a written rule.
 6. The hold-before-insert bug from section 7 came from generated code that only ever ran against a fake.
 
-## 11. Team
+## 11. Team and roles
+
+The brief asks for the lead roles to rotate between phases. This is who led what:
+
+| Role | Phase 1 | Phase 2 |
+|---|---|---|
+| Requirements and product lead | Mohamed Talaat Sayed (with Tameer Saeed as co-lead) | [confirm] |
+| Architecture lead | Marwan Mohammed Hassan | [confirm] |
+| Quality and DevOps lead | Seif Eldin Elgendy [confirm] | Seif Eldin Elgendy (CI/CD, the PR check bot, and reviewer on every pull request) |
+
+And this is how the Phase 2 work was split by track:
 
 | Track | Member | Main work |
 |---|---|---|
 | 1. Ledger, login, audit, demo page | Mohamed Talaat Sayed | login with JWT, wallet with row locking, idempotency, audit log, demo page, hard case 4 |
 | 2. Catalog, fees, fraud, refunds | [name] | fee strategies, fraud chain, biller catalog, default limits (finished with the lead near the deadline) |
 | 3. Payment engine and adapters | Marwan Mohammed Hassan | state machine, payment execution, ElectroCo, AquaCo and TopUpNet adapters, hard cases 1, 2, 3 and 6, ADR-0003 |
-| 4. Events, reconciliation, DevOps | Mohamed Hesham (Shade), also reviewer | RabbitMQ and notifications, reconciliation, mock billers, CI/CD, ElectroCo v2, NetCo, payment API wiring, hard cases 5 and 7 |
+| 4. Events, reconciliation, DevOps | Seif Eldin Elgendy, also reviewer | RabbitMQ and notifications, reconciliation, mock billers, CI/CD, ElectroCo v2, NetCo, payment API wiring, hard cases 5 and 7 |
 
 ## Appendix
 

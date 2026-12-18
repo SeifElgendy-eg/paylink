@@ -1,6 +1,6 @@
 # Track 2 — Catalog, Fees, Fraud, Refunds, Daily totals
 
-**Owner:** Person 2 — _(name)_ · **Reviewer:** Shade
+**Owner:** Person 2 — _(name)_ · **Reviewer:** Seif Eldin Elgendy
 **Folders:** `src/biller_catalog/`, `src/fees_commissions/`, `src/fraud_checks/`, `src/payment_processing/refunds*`
 **Tables:** billers, biller_services, fee_rules, promotions, commissions, fraud_rules, refund_requests
 **FRs:** FR-6, FR-7, FR-16, FR-17, FR-18, FR-19, FR-24, FR-27, FR-28
@@ -55,12 +55,12 @@ Only Person 2 edits this file.
 
 ## Update log (newest first)
 - 2026-12-18 23:50 — Strategy and Chain of Responsibility pattern notes (`docs/report/`) · next: admin endpoints, refunds, daily totals
-- 2026-12-18 19:55 — fee strategies, fraud chain (from `fraud_rules`), `find_service`, `GET /billers`, migration 0008 (default fraud rules) + demo catalog seed (`SEED_DEMO_DATA`); done by Shade with Claude while Person 2 is away (branch `track-2/fees-fraud-catalog`) · next: admin endpoints, refunds, daily totals
+- 2026-12-18 19:55 — fee strategies, fraud chain (from `fraud_rules`), `find_service`, `GET /billers`, migration 0008 (default fraud rules) + demo catalog seed (`SEED_DEMO_DATA`); done by Seif Eldin Elgendy with Claude while Person 2 is away (branch `track-2/fees-fraud-catalog`) · next: admin endpoints, refunds, daily totals
 
 ## Prompt log (reviewer copies these into `docs/prompt-log.md` on merge)
 
 | Date | Author | Stage | Tool and model | Prompt | Summary of answer | Verdict (accepted, fixed, rejected) and why |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-18 | Shade | Design | Claude Code (Opus 5.5) | "Seed the shared billers as Track 2's migration (AGENTS rule 14)" | Claude found many tests already insert a biller with code ELECTROCO, so a catalog migration would break them; proposed: fraud rules in migration 0008, billers/services/fees in `seed/demo_catalog.sql` applied at startup with `SEED_DEMO_DATA=true` | Fixed — rule 14 changed to match; tests call `seed_demo` when they need the catalog |
-| 2026-12-18 | Shade | Test | Claude Code (Opus 5.5) | "Write the red tests for fees and fraud from section 5 and FR-16..19" | Boundary tests (200.00 vs 200.01, 4.99/10000.01, exactly at the daily limit, 6th payment in window) + DB tests for promotions and live rule edits (FR-24) | Accepted |
-| 2026-12-18 | Shade | Implement | Claude Code (Opus 5.5) | "Make them green" | A stored rule missing a value now returns an error instead of silently charging 0.00 | Accepted — a missing value must not become a free payment |
+| 2026-12-18 | Seif Eldin Elgendy | Design | Claude Code (Opus 5.5) | "Seed the shared billers as Track 2's migration (AGENTS rule 14)" | Claude found many tests already insert a biller with code ELECTROCO, so a catalog migration would break them; proposed: fraud rules in migration 0008, billers/services/fees in `seed/demo_catalog.sql` applied at startup with `SEED_DEMO_DATA=true` | Fixed — rule 14 changed to match; tests call `seed_demo` when they need the catalog |
+| 2026-12-18 | Seif Eldin Elgendy | Test | Claude Code (Opus 5.5) | "Write the red tests for fees and fraud from section 5 and FR-16..19" | Boundary tests (200.00 vs 200.01, 4.99/10000.01, exactly at the daily limit, 6th payment in window) + DB tests for promotions and live rule edits (FR-24) | Accepted |
+| 2026-12-18 | Seif Eldin Elgendy | Implement | Claude Code (Opus 5.5) | "Make them green" | A stored rule missing a value now returns an error instead of silently charging 0.00 | Accepted — a missing value must not become a free payment |

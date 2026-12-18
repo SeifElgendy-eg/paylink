@@ -20,7 +20,7 @@
 <!-- Contract changes, new crates, things touched outside your folders, blockers. -->
 
 ---
-## Reviewer (Shade)
+## Reviewer (Seif Eldin Elgendy)
 - [ ] 🤖 Automatic PR checks comment: no ❌, every ⚠️ explained
 - [ ] CI green
 - [ ] Logic makes sense and matches the user story

@@ -1,6 +1,6 @@
 # ADR-0002: Event-driven notifications, synchronous billers
 
-**Status:** Accepted · **Date:** 2026-12-18 · **Author:** Shade (Track 4)
+**Status:** Accepted · **Date:** 2026-12-18 · **Author:** Seif Eldin Elgendy (Track 4)
 
 ## Context
 

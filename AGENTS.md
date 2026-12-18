@@ -49,9 +49,9 @@ Add a crate only if the task needs it, and say so in the PR description.
 | 1 Core ledger, login, audit, demo page, NetCo | Person 1 | `src/accounts_wallet/`, `src/audit/`, `src/app.rs` middleware, `static/`, NetCo files in `src/biller_integration/netco*` + `mock_billers/netco/` | accounts, wallets, top_ups, ledger_entries, audit_logs |
 | 2 Catalog, fees, fraud, refunds, daily totals | Person 2 | `src/biller_catalog/`, `src/fees_commissions/`, `src/fraud_checks/`, refund files in `src/payment_processing/refunds*` | billers, biller_services, fee_rules, promotions, commissions, fraud_rules, refund_requests |
 | 3 Payment engine + adapters | Person 3 | `src/payment_processing/` (except refunds), `src/biller_integration/` (except ElectroCo v2 + NetCo) | payments |
-| 4 Events, reconciliation, mocks, DevOps, v2 change | Person 4 (Shade) | `src/notifications/`, `src/reconciliation/`, `src/shared/events.rs` impls, `mock_billers/`, `src/biller_integration/electroco_v2*`, `docker-compose.yml`, `Dockerfile`, `.github/workflows/`, `README.md` | notifications, reconciliation_reports, reconciliation_discrepancies |
+| 4 Events, reconciliation, mocks, DevOps, v2 change | Person 4 (Seif Eldin Elgendy) | `src/notifications/`, `src/reconciliation/`, `src/shared/events.rs` impls, `mock_billers/`, `src/biller_integration/electroco_v2*`, `docker-compose.yml`, `Dockerfile`, `.github/workflows/`, `README.md` | notifications, reconciliation_reports, reconciliation_discrepancies |
 
-**Reviewer for every PR: Shade (Mohamed Hesham).** Shade also owns Track 4,
+**Reviewer for every PR: Seif Eldin Elgendy.** He also owns Track 4,
 and GitHub doesn't let him approve his own PRs — any teammate approves those.
 
 ### Editing rules
@@ -220,10 +220,10 @@ Do **not** edit `TODO.md` or `docs/prompt-log.md`. Both are automatic:
 - Branch name: `track-<N>/<short-feature>` (e.g. `track-2/fee-strategies`).
 - Small PRs (one feature or one hard case). Merge roughly every 2 hours.
 - Use the PR template (it appears automatically on GitHub).
-- Reviewer: **Shade**. A bot comment ("🤖 Automatic PR checks") already checks
+- Reviewer: **Seif Eldin Elgendy**. A bot comment ("🤖 Automatic PR checks") already checks
   TDD commit order, tests included, track ownership, edited migrations, floats
   for money and the progress file. Fix every ❌ before asking for review;
-  explain any ⚠️ in the PR description. Shade then only reviews the logic.
+  explain any ⚠️ in the PR description. Seif Eldin Elgendy then only reviews the logic.
 - PRs that only change docs (progress file, ADRs, report) skip the Rust build.
 - **Merge with a normal merge commit, never squash** — squashing collapses
   the `test (red)` → `feat (green)` commits, and that order is our graded TDD

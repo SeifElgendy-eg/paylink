@@ -1,6 +1,6 @@
 # Design Pattern Note: Chain of Responsibility
 
-**Author:** Shade for Person 2 (Track 2) · **Module:** `src/fraud_checks/`
+**Author:** Seif Eldin Elgendy for Person 2 (Track 2) · **Module:** `src/fraud_checks/`
 
 ## 1. Problem
 Before money is held, a payment must pass four checks in a set order (FR-18, FR-19): blocked account → velocity (more than 5 payments in 60 s blocks for 10 min) → single payment between 5 and 10,000 → daily limit (5,000 basic / 30,000 verified). The first failure must stop the payment with a clear reason. Admins can reorder, disable or retune rules in `fraud_rules` without a restart (FR-24).

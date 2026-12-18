@@ -1,6 +1,6 @@
 # Design Pattern Note: Observer (event-driven)
 
-**Author:** Shade (Track 4) · **Module:** `src/shared/events.rs`, `src/notifications/`
+**Author:** Seif Eldin Elgendy (Track 4) · **Module:** `src/shared/events.rs`, `src/notifications/`
 
 ## 1. Problem
 
