@@ -1,0 +1,169 @@
+//! Payment Processing core engine — OWNER: Track 3.
+//! Depends only on module traits (`WalletService`, `FeeService`, `FraudChecker`,
+//! `BillerAdapter`, `EventPublisher`, `Clock`) so every flow is testable with fakes.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::biller_integration::BillerAdapter;
+use crate::fees_commissions::FeeService;
+use crate::shared::error::AppResult;
+use crate::shared::money::Money;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InquiryResponse {
+    pub bill_amount: Money,
+    pub service_fee: Money,
+    pub total_amount: Money,
+    pub customer_name: Option<String>,
+}
+
+/// FR-8: ask the biller for the amount due (unless the customer supplied it,
+/// e.g. mobile top-up), then ask `FeeService` for the fee and total.
+pub async fn inquire_payment(
+    _db: &PgPool,
+    _service_id: Uuid,
+    _fields: &Value,
+    _supplied_amount: Option<Money>,
+    _biller: &dyn BillerAdapter,
+    _fees: &dyn FeeService,
+) -> AppResult<InquiryResponse> {
+    todo!("Track 3: TDD FR-8 inquiry")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use sqlx::postgres::PgPoolOptions;
+
+    use crate::biller_integration::{BillQuote, BillerError, BillerResult, PaymentRequest};
+    use crate::fees_commissions::FeeQuote;
+    use crate::shared::error::AppError;
+    use crate::shared::money::dec;
+
+    struct FakeBiller {
+        quote: Result<BillQuote, String>,
+    }
+
+    #[async_trait]
+    impl BillerAdapter for FakeBiller {
+        async fn inquire(&self, _fields: &Value) -> Result<BillQuote, BillerError> {
+            match &self.quote {
+                Ok(q) => Ok(q.clone()),
+                Err(msg) => Err(BillerError::BadResponse(msg.clone())),
+            }
+        }
+        async fn pay(&self, _request: &PaymentRequest) -> Result<BillerResult, BillerError> {
+            unreachable!()
+        }
+        async fn query_status(&self, _payment_reference: &str) -> Result<BillerResult, BillerError> {
+            unreachable!()
+        }
+    }
+
+    struct FakeFees {
+        fee: Money,
+    }
+
+    #[async_trait]
+    impl FeeService for FakeFees {
+        async fn quote(
+            &self,
+            _db: &PgPool,
+            _service_id: Uuid,
+            bill_amount: Money,
+        ) -> AppResult<FeeQuote> {
+            Ok(FeeQuote {
+                bill_amount,
+                service_fee: self.fee,
+                total_amount: bill_amount + self.fee,
+            })
+        }
+
+        fn agent_commission(&self, service_fee: Money) -> Money {
+            service_fee * dec!(0.40)
+        }
+    }
+
+    fn lazy_pool() -> PgPool {
+        PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/paylink")
+            .expect("lazy pool")
+    }
+
+    #[tokio::test]
+    async fn inquiry_returns_amount_fee_total_and_customer_name() {
+        let biller = FakeBiller {
+            quote: Ok(BillQuote {
+                bill_amount: dec!(350.00),
+                customer_name: Some("Ahmed Ali".into()),
+            }),
+        };
+        let fees = FakeFees { fee: dec!(2.50) };
+
+        let res = inquire_payment(
+            &lazy_pool(),
+            Uuid::new_v4(),
+            &json!({"meter_number": "12345678"}),
+            None,
+            &biller,
+            &fees,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.bill_amount, dec!(350.00));
+        assert_eq!(res.service_fee, dec!(2.50));
+        assert_eq!(res.total_amount, dec!(352.50));
+        assert_eq!(res.customer_name.as_deref(), Some("Ahmed Ali"));
+    }
+
+    #[tokio::test]
+    async fn inquiry_with_supplied_amount_skips_biller_and_quotes_fee() {
+        let biller = FakeBiller {
+            quote: Err("TopUpNet does not support inquiry".into()),
+        };
+        let fees = FakeFees { fee: dec!(1.00) };
+
+        let res = inquire_payment(
+            &lazy_pool(),
+            Uuid::new_v4(),
+            &json!({"phone_number": "01012345678"}),
+            Some(dec!(50.00)),
+            &biller,
+            &fees,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.bill_amount, dec!(50.00));
+        assert_eq!(res.service_fee, dec!(1.00));
+        assert_eq!(res.total_amount, dec!(51.00));
+        assert_eq!(res.customer_name, None);
+    }
+
+    #[tokio::test]
+    async fn inquiry_maps_biller_refusal_to_bad_request() {
+        let biller = FakeBiller {
+            quote: Err("E100 Meter not found".into()),
+        };
+        let fees = FakeFees { fee: dec!(2.50) };
+
+        let err = inquire_payment(
+            &lazy_pool(),
+            Uuid::new_v4(),
+            &json!({"meter_number": "000"}),
+            None,
+            &biller,
+            &fees,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::BadRequest(msg) if msg.contains("E100")));
+    }
+}
