@@ -10,6 +10,7 @@ pub mod routes;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::audit::{self, ActorType, AuditEntry};
@@ -104,6 +105,10 @@ pub struct Report {
 
 const HEADER: &str = "reference,amount,status,settled_at";
 const MISSING: &str = "MISSING";
+const DUPLICATE: &str = "DUPLICATE";
+/// Column sizes in migrations/0006 (payment_reference, source_file).
+const MAX_REFERENCE: usize = 100;
+const MAX_SOURCE_FILE: usize = 255;
 
 /// Parses `reference,amount,status,settled_at` CSV. Errors name the line.
 // shortcut: plain comma split, no quoted fields; fine for the contract's format.
@@ -126,11 +131,22 @@ pub fn parse_settlement(csv: &str) -> Result<Vec<SettlementRecord>, String> {
                 .collect::<Vec<_>>()
                 .try_into()
                 .map_err(|_| format!("line {n}: expected 4 columns"))?;
+            if reference.is_empty() || reference.chars().count() > MAX_REFERENCE {
+                return Err(format!(
+                    "line {n}: reference must be 1 to {MAX_REFERENCE} characters"
+                ));
+            }
+            let amount: Money = amount
+                .parse()
+                .map_err(|_| format!("line {n}: bad amount `{amount}`"))?;
+            if amount.is_sign_negative() || amount.normalize().scale() > 2 {
+                return Err(format!(
+                    "line {n}: amount must be >= 0 with at most 2 decimals, got `{amount}`"
+                ));
+            }
             Ok(SettlementRecord {
                 reference: reference.to_owned(),
-                amount: amount
-                    .parse()
-                    .map_err(|_| format!("line {n}: bad amount `{amount}`"))?,
+                amount,
                 status: match status {
                     "SETTLED" => SettlementStatus::Settled,
                     "REVERSED" => SettlementStatus::Reversed,
@@ -163,7 +179,6 @@ fn paylink_kept(payment: &PaylinkPayment) -> Money {
 /// Compares the file with PayLink's payments (those it names + the ones the
 /// biller should have listed). Pure: no database.
 pub fn reconcile(records: &[SettlementRecord], payments: &[PaylinkPayment]) -> Outcome {
-    use std::collections::{HashMap, HashSet};
     let by_reference: HashMap<&str, &PaylinkPayment> =
         payments.iter().map(|p| (p.reference.as_str(), p)).collect();
     let mut outcome = Outcome {
@@ -171,7 +186,39 @@ pub fn reconcile(records: &[SettlementRecord], payments: &[PaylinkPayment]) -> O
         findings: Vec::new(),
     };
 
+    let biller_kept = |r: &SettlementRecord| match r.status {
+        SettlementStatus::Settled => r.amount,
+        SettlementStatus::Reversed => Money::ZERO,
+    };
+    let mut times_listed: HashMap<&str, usize> = HashMap::new();
     for record in records {
+        *times_listed.entry(record.reference.as_str()).or_default() += 1;
+    }
+    let mut reported_duplicates: HashSet<&str> = HashSet::new();
+
+    for record in records {
+        let reference = record.reference.as_str();
+        // Listed more than once: one DUPLICATE finding for all its lines, never a match.
+        if times_listed[reference] > 1 {
+            if reported_duplicates.insert(reference) {
+                let payment = by_reference.get(reference);
+                let listed_total: Money = records
+                    .iter()
+                    .filter(|r| r.reference == reference)
+                    .map(biller_kept)
+                    .sum();
+                outcome.findings.push(Finding {
+                    payment_id: payment.map(|p| p.id),
+                    payment_reference: reference.to_owned(),
+                    paylink_status: payment
+                        .map_or_else(|| MISSING.into(), |p| status_name(p.status)),
+                    biller_status: DUPLICATE.into(),
+                    amount_difference: listed_total
+                        - payment.map_or(Money::ZERO, |p| paylink_kept(p)),
+                });
+            }
+            continue;
+        }
         let (biller_kept, biller_status) = match record.status {
             SettlementStatus::Settled => (record.amount, "SETTLED"),
             SettlementStatus::Reversed => (Money::ZERO, "REVERSED"),
@@ -228,6 +275,11 @@ pub fn reconcile(records: &[SettlementRecord], payments: &[PaylinkPayment]) -> O
 
 /// Runs reconciliation for one settlement file and stores the report.
 pub async fn run(db: &PgPool, clock: &dyn Clock, request: RunRequest) -> AppResult<Report> {
+    if request.source_file.chars().count() > MAX_SOURCE_FILE {
+        return Err(AppError::BadRequest(format!(
+            "source_file longer than {MAX_SOURCE_FILE} characters"
+        )));
+    }
     let records = parse_settlement(&request.content).map_err(AppError::BadRequest)?;
     let biller_id: Uuid = sqlx::query_scalar("SELECT id FROM billers WHERE code = $1")
         .bind(&request.biller_code)
@@ -247,10 +299,10 @@ pub async fn run(db: &PgPool, clock: &dyn Clock, request: RunRequest) -> AppResu
     let payments: Vec<PaylinkPayment> = sqlx::query_as(
         "SELECT p.id, p.reference, p.status, p.bill_amount
          FROM payments p JOIN biller_services s ON s.id = p.biller_service_id
-         WHERE p.reference = ANY($1)
-            OR (s.biller_id = $2 AND (
-                   (p.status = $3 AND p.completed_at >= $5 AND p.completed_at < $6)
-                OR (p.status = $4 AND p.unknown_at < $6)))
+         WHERE s.biller_id = $2
+           AND (p.reference = ANY($1)
+                OR (p.status = $3 AND p.completed_at >= $5 AND p.completed_at < $6)
+                OR (p.status = $4 AND p.unknown_at < $6))
          ORDER BY p.reference",
     )
     .bind(&references)
@@ -269,6 +321,29 @@ pub async fn run(db: &PgPool, clock: &dyn Clock, request: RunRequest) -> AppResu
     // stay as discrepancies; this module never writes payments.status.
 
     let mut tx = db.begin().await?;
+    // Same file twice -> 409. The lock makes two concurrent runs of it queue up.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!(
+            "reconciliation:{biller_id}:{}:{}",
+            request.settlement_date, request.source_file
+        ))
+        .execute(&mut *tx)
+        .await?;
+    let already_run: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM reconciliation_reports
+                        WHERE biller_id = $1 AND settlement_date = $2 AND source_file = $3)",
+    )
+    .bind(biller_id)
+    .bind(request.settlement_date)
+    .bind(&request.source_file)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_run {
+        return Err(AppError::Conflict(format!(
+            "{} for {} was already reconciled",
+            request.source_file, request.settlement_date
+        )));
+    }
     let mut report: Report = sqlx::query_as(
         "INSERT INTO reconciliation_reports
              (biller_id, settlement_date, source_file, total_matched, total_discrepancies, generated_at)
