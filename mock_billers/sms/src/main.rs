@@ -1,19 +1,75 @@
 //! Fake SMS / push provider. Down on `?down=true` or env `SMS_DOWN=true` (hard case #5).
 //! Contract: docs/contracts/mock-billers.md
 
-use axum::Router;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[derive(Clone, Default)]
-pub struct AppState {}
+pub struct AppState {
+    always_down: bool,
+    counter: Arc<AtomicU64>,
+}
 
 impl AppState {
-    pub fn new(_down: bool) -> Self {
-        Self {}
+    pub fn new(always_down: bool) -> Self {
+        Self {
+            always_down,
+            counter: Arc::default(),
+        }
     }
 }
 
-pub fn app(_state: AppState) -> Router {
+#[derive(Deserialize)]
+struct Switches {
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    down: bool,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    channel: String,
+}
+
+pub fn app(state: AppState) -> Router {
     Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/send", post(send))
+        .with_state(state)
+}
+
+async fn send(
+    State(state): State<AppState>,
+    Query(s): Query<Switches>,
+    Json(message): Json<Message>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(ms) = s.delay_ms {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    if state.always_down || s.down {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "provider unavailable"})),
+        );
+    }
+    if !matches!(message.channel.as_str(), "SMS" | "PUSH") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "channel must be SMS or PUSH"})),
+        );
+    }
+    let n = state.counter.fetch_add(1, Ordering::Relaxed);
+    (
+        StatusCode::OK,
+        Json(json!({"message_id": format!("MSG-{n:04x}"), "status": "SENT"})),
+    )
 }
 
 #[tokio::main]
