@@ -55,8 +55,9 @@ async fn completed_payment_sends_sms_and_push(pool: PgPool) {
 
     let rows = rows(&pool).await;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].0, Channel::Sms);
-    assert_eq!(rows[1].0, Channel::Push);
+    // ORDER BY channel is alphabetical: PUSH before SMS.
+    assert_eq!(rows[0].0, Channel::Push);
+    assert_eq!(rows[1].0, Channel::Sms);
     for (_, status, retries, recipient, message) in &rows {
         assert_eq!(*status, NotificationStatus::Sent);
         assert_eq!(*retries, 0);
