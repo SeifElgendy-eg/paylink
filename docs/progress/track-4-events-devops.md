@@ -43,9 +43,9 @@ Only Person 4 edits this file.
 - [ ] **#8** add a new biller → only `src/biller_integration/` + config change (test + git-diff evidence)
 
 ### ElectroCo v2 change request
-- [ ] v2 tests first: renamed fields, pounds → piasters, request signing
-- [ ] `electroco_v2` adapter; switch via `billers.adapter_key` only
-- [ ] PR diff proving zero edits outside `biller_integration` + config
+- [x] v2 tests first: renamed fields, pounds → piasters, request signing
+- [ ] `electroco_v2` adapter; switch via `billers.adapter_key` only (adapter done; one factory line left for Track 3)
+- [x] PR diff proving zero edits outside `biller_integration` + config
 
 ### Deploy & performance
 - [x] Build images in CI, local deploy on `main` with health check + rollback (`cd.yml`; mock images auto-built from `mock_billers/*/Dockerfile`)
@@ -63,9 +63,11 @@ Only Person 4 edits this file.
 ---
 
 ## Blocked by / needs from others
+- Track 3: in `BillerFactory::for_key`, add `"electroco_v2" => ElectroCoV2::from_env().map(|a| Arc::new(a) as Arc<dyn BillerAdapter>)`; Track 2 seed: ElectroCo `adapter_key` = `electroco_v2` to switch.
 - Track 3: review and tick their sign-off box in `docs/contracts/mock-billers.md`.
 
 ## Update log (newest first)
+- 2026-12-18 12:45 — ElectroCo v2 adapter (`src/biller_integration/electroco_v2.rs`): meter_number→meterId etc., Decimal pounds→integer piasters (refuses fractions), HMAC-SHA256 signature, 10 s timeout; diff = biller_integration + Cargo deps only (branch `track-4/electroco-v2`) · next: notifications
 - 2026-12-18 12:00 — Compose: 4 mocks + rabbitmq:3-management (healthcheck); app depends_on them and gets ELECTROCO_URL / AQUACO_URL / TOPUPNET_URL / SMS_URL / AMQP_URL; CI and CD build mock images as `paylink-mock-<name>:local` (branch `track-4/compose-services`) · next: ElectroCo v2 adapter
 - 2026-12-18 11:30 — Mock billers: electroco (v1+v2, 9001), aquaco (SOAP, 9002), topupnet (202 + callback, 9003), sms (9004); each its own crate + Dockerfile, tests first; CI now runs the mocks' fmt/clippy/tests (branch `track-4/mock-billers`) · next: compose services
 - 2026-12-18 10:30 — Mock biller contracts filled in: ElectroCo v1/v2, AquaCo SOAP, TopUpNet callback, SMS provider, settlement CSV, BillerResult mapping (branch `track-4/mock-contracts`) · next: mock billers
@@ -80,3 +82,4 @@ Only Person 4 edits this file.
 | 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** Track 3 needs runnable mocks matching `docs/contracts/mock-billers.md`.<br>**Task:** One tiny standalone Axum crate per mock (electroco, aquaco, topupnet, sms) with a Dockerfile, tests first for each contract + `delay_ms` / `force_fail` / `duplicate_callback` / `down`. | Four crates with in-memory state; red→green commit pair per mock (35 tests); ElectroCo v2 checks HMAC-SHA256 over the raw body; AquaCo answers SOAP faults with HTTP 500; TopUpNet calls back after 100 ms. | **Fixed:** the first TopUpNet `delay_ms` test really slept; changed to `#[tokio::test(start_paused = true)]` like the others so no test waits on the wall clock (AGENTS rule 11 spirit). |
 | 2026-12-18 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** mocks are separate crates.<br>**Task:** make sure CI runs their tests. | Added a CI step looping over `mock_billers/*/Cargo.toml` (fmt, clippy, test) with a shared `target/mocks` dir. | **Fixed:** root `cargo test` silently skips nested crates, so without this step the mock tests would never run in CI. Rejected making the root a Cargo workspace: the app Dockerfile only copies `src/`, so a workspace would break the image build. |
 | 2026-12-18 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** mocks exist; the app needs them plus RabbitMQ in the stack.<br>**Task:** Add the 4 mocks + `rabbitmq:3-management` (healthcheck) to `docker-compose.yml`, app `depends_on` them, pass `ELECTROCO_URL`, `AQUACO_URL`, `TOPUPNET_URL`, `SMS_URL`, `AMQP_URL`; leave the app's image / `APP_PORT` / `DATABASE_URL` lines alone. | Five new services, app env + depends_on; mock images tagged `paylink-mock-<name>:local` in compose, CI and CD. | **Fixed:** CD starts the stack with `--no-build` but never built mock images, so with the new `depends_on` every deploy would fail pulling them; added a "Build mock images" step to `cd.yml` and aligned CI's tag (`:ci` → `:local`). |
+| 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** ElectroCo v2 change request: renamed fields, amounts in piasters, signed requests; NFR-4 says only `src/biller_integration/` + config may change.<br>**Task:** `electroco_v2.rs` implementing `BillerAdapter`; unit-test mapping, piaster conversion (Decimal) and signature first. | Pure functions (`to_piasters`, `from_piasters`, `sign`, `pay_body`, `parse_result`, `parse_quote`) tested with openssl HMAC vectors, plus an in-process fake ElectroCo that checks the signature over HTTP; 10 s client timeout → `BillerError::Timeout`. | **Fixed:** first draft rounded `12.345` EGP to 1235 piasters; changed to refuse a fraction of a piaster instead of silently changing the amount the customer approved. **Rejected:** a default `dev-secret` when `ELECTROCO_V2_SECRET` is missing; `from_env()` returns `None` so a misconfigured deploy can't sign with a known key. |
