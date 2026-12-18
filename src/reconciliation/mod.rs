@@ -439,6 +439,41 @@ PAY-2,120.00,REVERSED,2026-12-18T21:00:00Z
         assert!(parse_settlement(too_few).is_err());
     }
 
+    #[test]
+    fn too_long_reference_is_rejected_with_the_line() {
+        let csv = format!(
+            "reference,amount,status,settled_at\nPAY-1,1.00,SETTLED,2026-12-18T21:00:00Z\n{},1.00,SETTLED,2026-12-18T21:00:00Z",
+            "R".repeat(101)
+        );
+        let err = parse_settlement(&csv).unwrap_err();
+        assert!(err.contains("line 3") && err.contains("100"), "{err}");
+        let ok = format!(
+            "reference,amount,status,settled_at\n{},1.00,SETTLED,2026-12-18T21:00:00Z",
+            "R".repeat(100)
+        );
+        assert!(parse_settlement(&ok).is_ok());
+    }
+
+    #[test]
+    fn negative_or_sub_piaster_amounts_are_rejected_with_the_line() {
+        let negative =
+            "reference,amount,status,settled_at\nPAY-1,-5.00,SETTLED,2026-12-18T21:00:00Z";
+        assert!(parse_settlement(negative).unwrap_err().contains("line 2"));
+        let three_places =
+            "reference,amount,status,settled_at\nPAY-1,1.005,SETTLED,2026-12-18T21:00:00Z";
+        assert!(
+            parse_settlement(three_places)
+                .unwrap_err()
+                .contains("line 2")
+        );
+        let trailing_zero =
+            "reference,amount,status,settled_at\nPAY-1,1.500,SETTLED,2026-12-18T21:00:00Z";
+        assert_eq!(
+            parse_settlement(trailing_zero).unwrap()[0].amount,
+            dec!(1.50)
+        );
+    }
+
     // ------------------------------------------------ matching
 
     #[test]
@@ -554,6 +589,30 @@ PAY-2,120.00,REVERSED,2026-12-18T21:00:00Z
                 paylink_status: "MISSING".into(),
                 biller_status: "SETTLED".into(),
                 amount_difference: dec!(10.00),
+            }]
+        );
+    }
+
+    // Listed twice: one discrepancy, never two matches.
+    #[test]
+    fn a_reference_listed_twice_is_a_discrepancy_not_two_matches() {
+        let paid = payment("PAY-1", PaymentStatus::Completed, dec!(350.00));
+        let outcome = reconcile(
+            &[
+                record("PAY-1", dec!(350.00), SettlementStatus::Settled),
+                record("PAY-1", dec!(350.00), SettlementStatus::Settled),
+            ],
+            std::slice::from_ref(&paid),
+        );
+        assert_eq!(outcome.matched, 0);
+        assert_eq!(
+            outcome.findings,
+            vec![Finding {
+                payment_id: Some(paid.id),
+                payment_reference: "PAY-1".into(),
+                paylink_status: "COMPLETED".into(),
+                biller_status: "DUPLICATE".into(),
+                amount_difference: dec!(350.00),
             }]
         );
     }
