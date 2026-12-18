@@ -41,9 +41,21 @@ impl AppState {
     }
 }
 
+/// The OpenAPI document. Add each new `#[utoipa::path]` handler here.
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(
+    health,
+    crate::notifications::routes::list,
+    crate::reconciliation::routes::run,
+    crate::reconciliation::routes::reports,
+    crate::reconciliation::routes::resolve,
+))]
+pub struct ApiDoc;
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/api-docs/openapi.json", get(openapi))
         .merge(crate::accounts_wallet::routes::router())
         .merge(crate::biller_catalog::routes::router())
         .merge(crate::fees_commissions::routes::router())
@@ -55,6 +67,11 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+#[utoipa::path(get, path = "/health", responses((status = 200, description = "The app is up")))]
 async fn health() -> Json<Value> {
     Json(json!({ "status": "Healthy" }))
+}
+
+async fn openapi() -> Json<utoipa::openapi::OpenApi> {
+    Json(<ApiDoc as utoipa::OpenApi>::openapi())
 }

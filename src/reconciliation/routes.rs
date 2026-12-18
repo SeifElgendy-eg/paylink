@@ -53,7 +53,7 @@ async fn support_actor(state: &AppState, headers: &HeaderMap) -> AppResult<Uuid>
     ),
     tag = "reconciliation"
 )]
-async fn run(
+pub(crate) async fn run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<RunRequest>,
@@ -69,7 +69,7 @@ async fn run(
     responses((status = 200, body = [Report])),
     tag = "reconciliation"
 )]
-async fn reports(
+pub(crate) async fn reports(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Json<Vec<Report>>> {
@@ -95,7 +95,7 @@ struct ResolveRequest {
     ),
     tag = "reconciliation"
 )]
-async fn resolve(
+pub(crate) async fn resolve(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
