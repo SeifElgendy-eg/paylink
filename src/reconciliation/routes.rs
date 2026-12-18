@@ -44,8 +44,10 @@ pub(crate) async fn run(
     user: AuthUser,
     Json(request): Json<RunRequest>,
 ) -> AppResult<Json<Report>> {
-    support_actor(&user)?;
-    Ok(Json(super::run(&state.db, &SystemClock, request).await?))
+    let actor = support_actor(&user)?;
+    Ok(Json(
+        super::run_by(&state.db, &SystemClock, actor, request).await?,
+    ))
 }
 
 /// Latest reconciliation reports, newest first.

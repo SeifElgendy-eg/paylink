@@ -274,7 +274,27 @@ pub fn reconcile(records: &[SettlementRecord], payments: &[PaylinkPayment]) -> O
 }
 
 /// Runs reconciliation for one settlement file and stores the report.
+/// Audited as a SYSTEM action (scheduled runs); support staff use [`run_by`].
 pub async fn run(db: &PgPool, clock: &dyn Clock, request: RunRequest) -> AppResult<Report> {
+    run_as(db, clock, None, request).await
+}
+
+/// A support user's run: audited with their account (AGENTS rule 4).
+pub async fn run_by(
+    db: &PgPool,
+    clock: &dyn Clock,
+    actor_account_id: Uuid,
+    request: RunRequest,
+) -> AppResult<Report> {
+    run_as(db, clock, Some(actor_account_id), request).await
+}
+
+async fn run_as(
+    db: &PgPool,
+    clock: &dyn Clock,
+    actor_account_id: Option<Uuid>,
+    request: RunRequest,
+) -> AppResult<Report> {
     if request.source_file.chars().count() > MAX_SOURCE_FILE {
         return Err(AppError::BadRequest(format!(
             "source_file longer than {MAX_SOURCE_FILE} characters"
@@ -373,6 +393,28 @@ pub async fn run(db: &PgPool, clock: &dyn Clock, request: RunRequest) -> AppResu
         .await?;
         report.discrepancies.push(discrepancy);
     }
+    audit::record(
+        &mut tx,
+        AuditEntry {
+            actor_account_id,
+            actor_type: if actor_account_id.is_some() {
+                ActorType::User
+            } else {
+                ActorType::System
+            },
+            action: "RECONCILIATION_RUN".into(),
+            entity_type: "reconciliation_report".into(),
+            entity_id: report.id,
+            reason: format!(
+                "{} {}: {} matched, {} discrepancies",
+                request.biller_code,
+                request.settlement_date,
+                report.total_matched,
+                report.total_discrepancies
+            ),
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok(report)
 }
