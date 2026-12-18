@@ -333,6 +333,9 @@ mod tests {
             customer_account_id: Uuid::nil(),
             status,
             reason: reason.map(Into::into),
+            bill_amount: crate::shared::money::dec!(350.00),
+            service_fee: crate::shared::money::dec!(2.50),
+            total_amount: crate::shared::money::dec!(352.50),
             occurred_at: Utc::now(),
         }
     }
@@ -348,6 +351,15 @@ mod tests {
             let text = message_for(&event(status, None)).expect("message");
             assert!(text.contains("PAY-20261218-0001"), "{status:?}: {text}");
         }
+    }
+
+    // FR-22: the SMS shows bill amount, fee and total.
+    #[test]
+    fn completed_message_has_the_amounts() {
+        let text = message_for(&event(PaymentStatus::Completed, None)).unwrap();
+        assert!(text.contains("350.00"), "{text}");
+        assert!(text.contains("2.50"), "{text}");
+        assert!(text.contains("352.50"), "{text}");
     }
 
     #[test]

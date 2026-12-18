@@ -211,6 +211,9 @@ mod tests {
             customer_account_id: Uuid::new_v4(),
             status: PaymentStatus::Completed,
             reason: None,
+            bill_amount: crate::shared::money::dec!(350.00),
+            service_fee: crate::shared::money::dec!(2.50),
+            total_amount: crate::shared::money::dec!(352.50),
             occurred_at: Utc::now(),
         }
     }
