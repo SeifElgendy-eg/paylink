@@ -309,4 +309,13 @@ mod tests {
         publisher.publish(event()).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
+
+    #[test]
+    fn retries_wait_twice_as_long_each_time() {
+        let base = std::time::Duration::from_secs(1);
+        assert_eq!(
+            [1, 2, 3].map(|attempt| retry_delay(attempt, base)),
+            [2, 4, 8].map(std::time::Duration::from_secs)
+        );
+    }
 }

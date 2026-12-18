@@ -10,8 +10,11 @@ use paylink::shared::events::{
     declare_queue,
 };
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// Tests wait 2/4/8 × this between retries instead of 2/4/8 s.
+const FAST_RETRY: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
 struct Recorder(Mutex<Vec<PaymentEvent>>);
@@ -33,7 +36,7 @@ async fn published_event_reaches_the_subscriber() {
     let recorder = Arc::new(Recorder::default());
     let queue = format!("test.{}", Uuid::new_v4());
     let (consumer_url, subscriber) = (url.clone(), recorder.clone());
-    tokio::spawn(async move { consume(&consumer_url, &queue, true, subscriber).await });
+    tokio::spawn(async move { consume(&consumer_url, &queue, true, FAST_RETRY, subscriber).await });
 
     let event = PaymentEvent {
         payment_id: Uuid::new_v4(),
@@ -182,7 +185,7 @@ async fn deliveries_until_settled(url: String, subscriber: Arc<Flaky>, expected:
         .publish(sample_event(subscriber.payment_id))
         .await;
     let consumer = subscriber.clone();
-    tokio::spawn(async move { consume(&url, &queue, true, consumer).await });
+    tokio::spawn(async move { consume(&url, &queue, true, FAST_RETRY, consumer).await });
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while *subscriber.calls.lock().unwrap() < expected {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -221,4 +224,58 @@ async fn always_failing_message_stops_after_three_redeliveries() {
         calls: Mutex::new(0),
     });
     assert_eq!(deliveries_until_settled(url, broken, 4).await, 4);
+}
+
+/// Always fails ITS event and notes when each try happened.
+struct Timed {
+    payment_id: Uuid,
+    tries: Mutex<Vec<Instant>>,
+}
+
+#[async_trait]
+impl EventSubscriber for Timed {
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
+        if event.payment_id == self.payment_id {
+            self.tries.lock().unwrap().push(Instant::now());
+        }
+        Err(SubscriberError("database down".into()))
+    }
+}
+
+// A failing event waits 2, 4, 8 × base between tries, so a short database
+// outage doesn't use up every try within a few milliseconds.
+#[tokio::test]
+async fn retries_back_off_2_4_8_times_the_base_delay() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let base = Duration::from_millis(100);
+    let timed = Arc::new(Timed {
+        payment_id: Uuid::new_v4(),
+        tries: Mutex::new(Vec::new()),
+    });
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    RabbitMqPublisher::new(url.clone())
+        .publish(sample_event(timed.payment_id))
+        .await;
+    let consumer = timed.clone();
+    tokio::spawn(async move { consume(&url, &queue, true, base, consumer).await });
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while timed.tries.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // no fifth try
+    let tries = timed.tries.lock().unwrap().clone();
+    assert_eq!(tries.len(), 4, "first try + 3 retries");
+    let gaps: Vec<Duration> = tries.windows(2).map(|w| w[1] - w[0]).collect();
+    for (gap, want) in gaps.iter().zip([200, 400, 800]) {
+        assert!(
+            *gap >= Duration::from_millis(want),
+            "gaps {gaps:?} should be at least 200/400/800 ms"
+        );
+    }
 }
