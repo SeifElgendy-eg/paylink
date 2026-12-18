@@ -299,17 +299,33 @@ impl NotificationSubscriber {
 #[async_trait]
 impl EventSubscriber for NotificationSubscriber {
     /// A provider outage is not an error (the row is stored and retried).
-    /// A database error is returned so the consumer retries the event; it
+    /// An unknown account or payment is logged and dropped (retrying can't help).
+    /// Any other database error is returned so the consumer retries the event; it
     /// never reaches the payment, which published and moved on (hard case #5).
     async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
         let Some(message) = message_for(event) else {
             return Ok(());
         };
-        self.notify(event, &message).await.map_err(|e| {
-            tracing::error!(payment_id = %event.payment_id, "could not record notification: {e}");
-            e.into()
-        })
+        match self.notify(event, &message).await {
+            Ok(()) => Ok(()),
+            // No such account / payment here: a retry can't make it appear.
+            Err(e) if is_permanent(&e) => {
+                tracing::warn!(payment_id = %event.payment_id, "dropping event for an unknown account or payment: {e}");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!(payment_id = %event.payment_id, "could not record notification: {e}");
+                Err(e.into())
+            }
+        }
     }
+}
+
+/// The account lookup found nothing, or the payment doesn't exist (foreign key).
+fn is_permanent(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::RowNotFound)
+        || e.as_database_error()
+            .is_some_and(|d| d.is_foreign_key_violation())
 }
 
 /// Queue the notification subscriber reads (bound to the payment-events exchange).
