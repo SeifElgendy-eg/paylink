@@ -247,11 +247,13 @@ pub async fn consume(
     subscriber: Arc<dyn EventSubscriber>,
 ) -> Result<(), lapin::Error> {
     use futures_lite::StreamExt;
-    use lapin::options::{BasicAckOptions, BasicConsumeOptions};
+    use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicQosOptions};
     use lapin::types::FieldTable;
 
     let (_connection, channel) = open(amqp_url).await?;
     bind_queue(&channel, queue, auto_delete).await?;
+    // One unacked event per consumer, so RabbitMQ hands the next one to a free consumer.
+    channel.basic_qos(1, BasicQosOptions::default()).await?;
     let mut deliveries = channel
         .basic_consume(
             queue.into(),

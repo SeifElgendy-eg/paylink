@@ -306,25 +306,32 @@ impl EventSubscriber for NotificationSubscriber {
 /// Queue the notification subscriber reads (bound to the payment-events exchange).
 pub const NOTIFICATION_QUEUE: &str = "paylink.notifications";
 
-/// Production wiring: consume payment events from `queue` into `subscriber`
-/// (reconnecting forever) and run its retry loop. `auto_delete` is for tests.
+/// Consumers sharing the notification queue: a slow SMS call holds up one
+/// event, not all of them. The per-payment lock in `notify` keeps them from
+/// double-sending.
+const CONSUMERS: usize = 8;
+
+/// Production wiring: `CONSUMERS` consumers move payment events from `queue`
+/// into `subscriber` (each reconnecting forever), plus its retry loop.
+/// `auto_delete` is for tests.
 pub fn spawn_workers(
     subscriber: Arc<NotificationSubscriber>,
     amqp_url: String,
     queue: &str,
     auto_delete: bool,
 ) {
-    let queue = queue.to_owned();
-    let consumer = subscriber.clone();
-    tokio::spawn(async move {
-        loop {
-            match consume(&amqp_url, &queue, auto_delete, RETRY_BASE, consumer.clone()).await {
-                Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
-                Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
+    for _ in 0..CONSUMERS {
+        let (amqp_url, queue, consumer) = (amqp_url.clone(), queue.to_owned(), subscriber.clone());
+        tokio::spawn(async move {
+            loop {
+                match consume(&amqp_url, &queue, auto_delete, RETRY_BASE, consumer.clone()).await {
+                    Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
+                    Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        }
-    });
+        });
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
