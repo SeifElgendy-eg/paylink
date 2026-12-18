@@ -11,8 +11,34 @@
 //! Each state happens at most once, so history = one timestamp column per
 //! state on the payments row (no history table). See docs/design ER note.
 
+
 pub mod routes;
 mod state;
+
+// Add near the top of src/payment_processing/mod.rs:
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentTimeline {
+    pub initiated_at: Option<DateTime<Utc>>,
+    pub funds_held_at: Option<DateTime<Utc>>,
+    pub sent_to_biller_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub failed_at: Option<DateTime<Utc>>,
+    pub unknown_at: Option<DateTime<Utc>>,
+    pub rejected_at: Option<DateTime<Utc>>,
+    pub refunded_at: Option<DateTime<Utc>>,
+}
+
+impl PaymentTimeline {
+    pub fn stamp(&mut self, _status: PaymentStatus, _at: DateTime<Utc>) {
+        todo!("Track 3: TDD this")
+    }
+
+    pub fn history(&self) -> Vec<(PaymentStatus, DateTime<Utc>)> {
+        todo!("Track 3: TDD this")
+    }
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -115,4 +141,47 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn stamp_sets_matching_timestamp_column() {
+        use chrono::TimeZone;
+        let t1 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 5).unwrap();
+
+        let mut timeline = super::PaymentTimeline::default();
+        timeline.stamp(Initiated, t1);
+        timeline.stamp(FundsHeld, t2);
+
+        assert_eq!(timeline.initiated_at, Some(t1));
+        assert_eq!(timeline.funds_held_at, Some(t2));
+        assert_eq!(timeline.completed_at, None);
+    }
+
+    #[test]
+    fn history_returns_stamped_states_sorted_by_time() {
+        use chrono::TimeZone;
+        let t1 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 2).unwrap();
+        let t3 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 12).unwrap();
+        let t4 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 1, 12).unwrap();
+
+        let mut timeline = super::PaymentTimeline::default();
+        // Stamp out of order to prove history() sorts by timestamp
+        timeline.stamp(Completed, t4);
+        timeline.stamp(Initiated, t1);
+        timeline.stamp(SentToBiller, t3);
+        timeline.stamp(FundsHeld, t2);
+
+        assert_eq!(
+            timeline.history(),
+            vec![
+                (Initiated, t1),
+                (FundsHeld, t2),
+                (SentToBiller, t3),
+                (Completed, t4),
+            ]
+        );
+    }
 }
+
+
