@@ -6,6 +6,7 @@
 //! folder + configuration. Nothing biller-specific may leak outside it.
 //! Contracts for the mock billers: docs/contracts/mock-billers.md
 
+pub mod electroco_v2;
 pub mod routes;
 
 use async_trait::async_trait;
