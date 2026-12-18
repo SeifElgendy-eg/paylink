@@ -1,19 +1,119 @@
 //! TopUpNet mock biller: accepts a top-up (202), then calls PayLink back.
 //! Contract: docs/contracts/mock-billers.md
 
-use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Gap between the 202 and the callback, so PayLink has stored SentToBiller first.
+const CALLBACK_AFTER: Duration = Duration::from_millis(100);
+
+type Reply = (StatusCode, Json<Value>);
 
 #[derive(Clone)]
-pub struct AppState {}
+pub struct AppState {
+    paylink_url: String,
+    /// reference -> latest status body (what GET /topups/{reference} returns).
+    topups: Arc<Mutex<HashMap<String, Value>>>,
+    counter: Arc<AtomicU64>,
+    http: reqwest::Client,
+}
 
 impl AppState {
-    pub fn new(_paylink_url: impl Into<String>) -> Self {
-        Self {}
+    pub fn new(paylink_url: impl Into<String>) -> Self {
+        Self {
+            paylink_url: paylink_url.into(),
+            topups: Arc::default(),
+            counter: Arc::default(),
+            http: reqwest::Client::new(),
+        }
     }
 }
 
-pub fn app(_state: AppState) -> Router {
+#[derive(Deserialize)]
+struct Faults {
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    force_fail: bool,
+    #[serde(default)]
+    duplicate_callback: bool,
+}
+
+#[derive(Deserialize)]
+struct TopUp {
+    reference: String,
+}
+
+pub fn app(state: AppState) -> Router {
     Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/topups", post(create))
+        .route("/topups/{reference}", get(status))
+        .with_state(state)
+}
+
+async fn create(
+    State(state): State<AppState>,
+    Query(f): Query<Faults>,
+    Json(topup): Json<TopUp>,
+) -> Reply {
+    if let Some(ms) = f.delay_ms {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    let n = state.counter.fetch_add(1, Ordering::Relaxed);
+    let transaction_id = format!("TN-{n:06x}");
+    let reference = topup.reference;
+    let record = |status: &str, error_code: Option<&str>| json!({"transaction_id": transaction_id, "reference": reference, "status": status, "error_code": error_code});
+    state
+        .topups
+        .lock()
+        .unwrap()
+        .insert(reference.clone(), record("pending", None));
+
+    let callback = if f.force_fail {
+        record("failed", Some("TN-301"))
+    } else {
+        record("success", None)
+    };
+    let times = if f.duplicate_callback { 2 } else { 1 };
+    tokio::spawn(send_callback(state, reference.clone(), callback, times));
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"transaction_id": transaction_id, "status": "ACCEPTED"})),
+    )
+}
+
+async fn send_callback(state: AppState, reference: String, callback: Value, times: usize) {
+    tokio::time::sleep(CALLBACK_AFTER).await;
+    state
+        .topups
+        .lock()
+        .unwrap()
+        .insert(reference, callback.clone());
+    let url = format!("{}/callbacks/topupnet", state.paylink_url);
+    for _ in 0..times {
+        if let Err(e) = state.http.post(&url).json(&callback).send().await {
+            eprintln!("callback to {url} failed: {e}");
+        }
+    }
+}
+
+async fn status(State(state): State<AppState>, Path(reference): Path<String>) -> Reply {
+    match state.topups.lock().unwrap().get(&reference) {
+        Some(body) => (StatusCode::OK, Json(body.clone())),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"reference": reference, "status": "NOT_FOUND"})),
+        ),
+    }
 }
 
 #[tokio::main]
