@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
 use crate::shared::clock::Clock;
-use crate::shared::events::{EventSubscriber, PaymentEvent, SubscriberError, consume};
+use crate::shared::events::{EventSubscriber, PaymentEvent, RETRY_BASE, SubscriberError, consume};
 
 /// Retries after the first attempt, before a notification is UNDELIVERED (FR-23).
 pub const MAX_RETRIES: i16 = 3;
@@ -88,8 +88,17 @@ impl HttpSmsClient {
 
     /// From config: `SMS_URL`.
     pub fn from_env() -> Self {
-        Self::new(std::env::var("SMS_URL").unwrap_or_else(|_| "http://localhost:9004".into()))
+        Self::new(sms_url(std::env::var("SMS_URL").ok()))
     }
+}
+
+/// `SMS_URL`, or the local mock with a warning (a forgotten variable would
+/// otherwise look like an SMS outage).
+fn sms_url(configured: Option<String>) -> String {
+    configured.unwrap_or_else(|| {
+        tracing::warn!("SMS_URL not set: sending SMS to the local mock at http://localhost:9004");
+        "http://localhost:9004".into()
+    })
 }
 
 #[async_trait]
@@ -290,7 +299,7 @@ impl NotificationSubscriber {
 #[async_trait]
 impl EventSubscriber for NotificationSubscriber {
     /// A provider outage is not an error (the row is stored and retried).
-    /// A database error is returned so the consumer requeues the event; it
+    /// A database error is returned so the consumer retries the event; it
     /// never reaches the payment, which published and moved on (hard case #5).
     async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
         let Some(message) = message_for(event) else {
@@ -306,25 +315,32 @@ impl EventSubscriber for NotificationSubscriber {
 /// Queue the notification subscriber reads (bound to the payment-events exchange).
 pub const NOTIFICATION_QUEUE: &str = "paylink.notifications";
 
-/// Production wiring: consume payment events from `queue` into `subscriber`
-/// (reconnecting forever) and run its retry loop. `auto_delete` is for tests.
+/// Consumers sharing the notification queue: a slow SMS call holds up one
+/// event, not all of them. The per-payment lock in `notify` keeps them from
+/// double-sending.
+const CONSUMERS: usize = 8;
+
+/// Production wiring: `CONSUMERS` consumers move payment events from `queue`
+/// into `subscriber` (each reconnecting forever), plus its retry loop.
+/// `auto_delete` is for tests.
 pub fn spawn_workers(
     subscriber: Arc<NotificationSubscriber>,
     amqp_url: String,
     queue: &str,
     auto_delete: bool,
 ) {
-    let queue = queue.to_owned();
-    let consumer = subscriber.clone();
-    tokio::spawn(async move {
-        loop {
-            match consume(&amqp_url, &queue, auto_delete, consumer.clone()).await {
-                Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
-                Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
+    for _ in 0..CONSUMERS {
+        let (amqp_url, queue, consumer) = (amqp_url.clone(), queue.to_owned(), subscriber.clone());
+        tokio::spawn(async move {
+            loop {
+                match consume(&amqp_url, &queue, auto_delete, RETRY_BASE, consumer.clone()).await {
+                    Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
+                    Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        }
-    });
+        });
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
@@ -354,6 +370,37 @@ pub async fn list_for_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collects log output so a test can read it.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn missing_sms_url_falls_back_to_localhost_with_a_warning() {
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let url = tracing::subscriber::with_default(subscriber, || sms_url(None));
+        assert_eq!(url, "http://localhost:9004");
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("WARN") && logged.contains("SMS_URL"),
+            "{logged}"
+        );
+        assert_eq!(sms_url(Some("http://sms:1".into())), "http://sms:1");
+    }
     use axum::http::StatusCode;
     use axum::routing::post;
     use axum::{Json, Router};

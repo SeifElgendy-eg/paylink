@@ -10,8 +10,11 @@ use paylink::shared::events::{
     declare_queue,
 };
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// Tests wait 2/4/8 × this between retries instead of 2/4/8 s.
+const FAST_RETRY: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
 struct Recorder(Mutex<Vec<PaymentEvent>>);
@@ -33,7 +36,7 @@ async fn published_event_reaches_the_subscriber() {
     let recorder = Arc::new(Recorder::default());
     let queue = format!("test.{}", Uuid::new_v4());
     let (consumer_url, subscriber) = (url.clone(), recorder.clone());
-    tokio::spawn(async move { consume(&consumer_url, &queue, true, subscriber).await });
+    tokio::spawn(async move { consume(&consumer_url, &queue, true, FAST_RETRY, subscriber).await });
 
     let event = PaymentEvent {
         payment_id: Uuid::new_v4(),
@@ -182,7 +185,7 @@ async fn deliveries_until_settled(url: String, subscriber: Arc<Flaky>, expected:
         .publish(sample_event(subscriber.payment_id))
         .await;
     let consumer = subscriber.clone();
-    tokio::spawn(async move { consume(&url, &queue, true, consumer).await });
+    tokio::spawn(async move { consume(&url, &queue, true, FAST_RETRY, consumer).await });
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while *subscriber.calls.lock().unwrap() < expected {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -193,9 +196,9 @@ async fn deliveries_until_settled(url: String, subscriber: Arc<Flaky>, expected:
     *subscriber.calls.lock().unwrap()
 }
 
-// A failure is nacked and requeued, so the event is handled once things recover.
+// A failure is retried after a wait, so the event is handled once things recover.
 #[tokio::test]
-async fn failed_delivery_is_requeued_and_handled_later() {
+async fn failed_delivery_is_retried_and_handled_later() {
     let Ok(url) = std::env::var("AMQP_URL") else {
         eprintln!("skipped: AMQP_URL not set");
         return;
@@ -221,4 +224,247 @@ async fn always_failing_message_stops_after_three_redeliveries() {
         calls: Mutex::new(0),
     });
     assert_eq!(deliveries_until_settled(url, broken, 4).await, 4);
+}
+
+/// Always fails ITS event and notes when each try happened.
+struct Timed {
+    payment_id: Uuid,
+    tries: Mutex<Vec<Instant>>,
+}
+
+#[async_trait]
+impl EventSubscriber for Timed {
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
+        if event.payment_id == self.payment_id {
+            self.tries.lock().unwrap().push(Instant::now());
+        }
+        Err(SubscriberError("database down".into()))
+    }
+}
+
+// A failing event waits 2, 4, 8 × base between tries, so a short database
+// outage doesn't use up every try within a few milliseconds.
+#[tokio::test]
+async fn retries_back_off_2_4_8_times_the_base_delay() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let base = Duration::from_millis(100);
+    let timed = Arc::new(Timed {
+        payment_id: Uuid::new_v4(),
+        tries: Mutex::new(Vec::new()),
+    });
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    RabbitMqPublisher::new(url.clone())
+        .publish(sample_event(timed.payment_id))
+        .await;
+    let consumer = timed.clone();
+    tokio::spawn(async move { consume(&url, &queue, true, base, consumer).await });
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while timed.tries.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // no fifth try
+    let tries = timed.tries.lock().unwrap().clone();
+    assert_eq!(tries.len(), 4, "first try + 3 retries");
+    let gaps: Vec<Duration> = tries.windows(2).map(|w| w[1] - w[0]).collect();
+    for (gap, want) in gaps.iter().zip([200, 400, 800]) {
+        assert!(
+            *gap >= Duration::from_millis(want),
+            "gaps {gaps:?} should be at least 200/400/800 ms"
+        );
+    }
+}
+
+/// Forwards every connection on `listener` to the real broker at `upstream`.
+async fn proxy(listener: tokio::net::TcpListener, upstream: String) {
+    while let Ok((mut inbound, _)) = listener.accept().await {
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            if let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            }
+        });
+    }
+}
+
+// Broker unreachable when the payment publishes; it comes back; the event
+// still arrives (kept in the publisher's queue and retried, not dropped).
+#[tokio::test]
+async fn event_published_while_broker_is_down_arrives_when_it_is_back() {
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let real = reqwest::Url::parse(&url).unwrap();
+    let upstream = format!(
+        "{}:{}",
+        real.host_str().unwrap(),
+        real.port().unwrap_or(5672)
+    );
+    // A free port with nothing listening on it = broker unreachable.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut down = real.clone();
+    down.set_host(Some("127.0.0.1")).unwrap();
+    down.set_port(Some(port)).unwrap();
+
+    let recorder = Arc::new(Recorder::default());
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    let (consumer_url, subscriber) = (url.clone(), recorder.clone());
+    tokio::spawn(async move { consume(&consumer_url, &queue, true, FAST_RETRY, subscriber).await });
+
+    let event = sample_event(Uuid::new_v4());
+    RabbitMqPublisher::new(down.to_string())
+        .publish(event.clone())
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // first sends fail
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tokio::spawn(proxy(listener, upstream)); // broker is back
+
+    let arrived = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let seen = recorder.0.lock().unwrap().clone();
+            if let Some(ours) = seen.into_iter().find(|e| e.payment_id == event.payment_id) {
+                return ours;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("event delivered after the broker came back");
+    assert_eq!(arrived, event);
+}
+
+/// RabbitMQ's view of `queue` (passive declare: changes nothing).
+async fn inspect(url: &str, queue: &str) -> lapin::Queue {
+    let connection = lapin::Connection::connect(url, lapin::ConnectionProperties::default())
+        .await
+        .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    channel
+        .queue_declare(
+            queue.into(),
+            lapin::options::QueueDeclareOptions {
+                passive: true,
+                ..Default::default()
+            },
+            lapin::types::FieldTable::default(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn consumer_count(url: &str, queue: &str) -> u32 {
+    inspect(url, queue).await.consumer_count()
+}
+
+/// Messages waiting in `queue`.
+async fn queued(url: &str, queue: &str) -> u32 {
+    inspect(url, queue).await.message_count()
+}
+
+// spawn_workers puts 8 consumers on the notification queue, so a slow SMS
+// provider holds up one event, not all of them.
+#[sqlx::test]
+async fn notification_workers_run_8_consumers_on_one_queue(pool: sqlx::PgPool) {
+    use common::*;
+    use paylink::notifications::{NotificationSubscriber, spawn_workers};
+    use paylink::shared::clock::FixedClock;
+
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    let subscriber = Arc::new(NotificationSubscriber::new(
+        pool,
+        Arc::new(FakeSms::default()),
+        Arc::new(FixedClock::at(start_time())),
+    ));
+    spawn_workers(subscriber, url.clone(), &queue, true);
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while consumer_count(&url, &queue).await < 8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert_eq!(consumer_count(&url, &queue).await, 8);
+}
+
+// The same event delivered to several consumers at once (redelivery, or a
+// payment that published twice) still sends one SMS and one push: the
+// per-payment lock in notify() lets only the first insert rows.
+#[sqlx::test]
+async fn parallel_consumers_never_double_send(pool: sqlx::PgPool) {
+    use common::*;
+    use paylink::notifications::{NotificationSubscriber, spawn_workers};
+    use paylink::shared::clock::FixedClock;
+
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let customer = insert_customer(&pool, "01077777777").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    let payment = insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-MQ-PAR",
+        PaymentStatus::Completed,
+    )
+    .await;
+    let sms = FakeSms::default();
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    // Fill the queue first, then start the consumers, so 8 of them take a
+    // copy at the same moment (published one by one they arrive spread out).
+    let publisher = RabbitMqPublisher::new(url.clone());
+    let event = event(payment, customer, "PAY-MQ-PAR", PaymentStatus::Completed);
+    for _ in 0..10 {
+        publisher.publish(event.clone()).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while queued(&url, &queue).await < 10 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    spawn_workers(
+        Arc::new(NotificationSubscriber::new(
+            pool.clone(),
+            Arc::new(sms.clone()),
+            Arc::new(FixedClock::at(start_time())),
+        )),
+        url,
+        &queue,
+        true,
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while sms.attempts() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // let every copy finish
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE payment_id = $1")
+        .bind(payment)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2, "one SMS row + one push row");
+    assert_eq!(sms.attempts(), 2, "each sent once");
 }

@@ -32,7 +32,7 @@ pub trait EventPublisher: Send + Sync {
 }
 
 /// A subscriber couldn't handle an event right now (e.g. its database is
-/// down). The consumer requeues the event and tries again, a few times.
+/// down). The consumer waits and tries again, a few times.
 #[derive(Debug, thiserror::Error)]
 #[error("subscriber failed: {0}")]
 pub struct SubscriberError(pub String);
@@ -66,63 +66,81 @@ impl EventPublisher for InMemoryPublisher {
 /// Fanout exchange every payment event goes to; each subscriber has its own queue.
 pub const EXCHANGE: &str = "paylink.payment_events";
 
-/// Publishes payment events to RabbitMQ. Connects lazily and reconnects after
-/// a failure; a publish failure is logged, never returned (hard case #5).
-/// The send runs in the background, so a slow or dead broker never delays
-/// the payment that published.
+/// Publishes payment events to RabbitMQ. `publish` only puts the event in an
+/// in-process queue, so a slow or dead broker never delays the payment that
+/// published (hard case #5). One sender task owns the connection: it sends
+/// events in order, waits for the broker to confirm each one, and keeps
+/// retrying the event at the head of the queue until the broker is back.
+/// Must be created inside a Tokio runtime (it starts the sender task).
 #[derive(Clone)]
 pub struct RabbitMqPublisher {
-    inner: Arc<PublisherInner>,
+    queue: tokio::sync::mpsc::Sender<PaymentEvent>,
 }
 
-struct PublisherInner {
-    url: String,
-    /// Connection kept next to its channel so it isn't dropped.
-    link: tokio::sync::Mutex<Option<(lapin::Connection, lapin::Channel)>>,
-}
-
+/// Events kept while the broker is down; past this, new events are dropped
+/// and logged. shortcut: in memory, so a restart during an outage loses the
+/// queued events; an outbox table is the upgrade if that matters.
+const PUBLISH_QUEUE: usize = 10_000;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const RESEND_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl RabbitMqPublisher {
     pub fn new(amqp_url: impl Into<String>) -> Self {
-        Self {
-            inner: Arc::new(PublisherInner {
-                url: amqp_url.into(),
-                link: tokio::sync::Mutex::new(None),
-            }),
+        let (queue, events) = tokio::sync::mpsc::channel(PUBLISH_QUEUE);
+        tokio::spawn(send_loop(amqp_url.into(), events));
+        Self { queue }
+    }
+}
+
+async fn send_loop(url: String, mut events: tokio::sync::mpsc::Receiver<PaymentEvent>) {
+    let mut link = None;
+    while let Some(event) = events.recv().await {
+        let body = serde_json::to_vec(&event).expect("PaymentEvent serializes");
+        while let Err(e) = send(&url, &mut link, &body).await {
+            link = None; // reconnect on the next try
+            tracing::warn!(payment_id = %event.payment_id, "payment event not published yet, retrying: {e}");
+            tokio::time::sleep(RESEND_AFTER).await;
         }
     }
 }
 
-impl PublisherInner {
-    async fn send(&self, body: &[u8]) -> Result<(), String> {
-        use lapin::options::BasicPublishOptions;
-        let mut link = self.link.lock().await;
-        if link.is_none() {
-            let opened = tokio::time::timeout(CONNECT_TIMEOUT, open(&self.url))
-                .await
-                .map_err(|_| "connect timed out".to_string())?
-                .map_err(|e| e.to_string())?;
-            *link = Some(opened);
-        }
-        let (_, channel) = link.as_ref().expect("just opened");
-        let sent = channel
-            .basic_publish(
-                EXCHANGE.into(),
-                "".into(),
-                BasicPublishOptions::default(),
-                body,
-                lapin::BasicProperties::default()
-                    .with_content_type("application/json".into())
-                    .with_delivery_mode(2), // persistent
-            )
-            .await;
-        if let Err(e) = sent {
-            *link = None; // reconnect next time
-            return Err(e.to_string());
-        }
-        Ok(())
+/// Sends one body, connecting first if needed; Ok only once the broker confirms it.
+async fn send(
+    url: &str,
+    link: &mut Option<(lapin::Connection, lapin::Channel)>,
+    body: &[u8],
+) -> Result<(), String> {
+    use lapin::options::{BasicPublishOptions, ConfirmSelectOptions};
+    if link.is_none() {
+        let (connection, channel) = tokio::time::timeout(CONNECT_TIMEOUT, open(url))
+            .await
+            .map_err(|_| "connect timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        channel
+            .confirm_select(ConfirmSelectOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        *link = Some((connection, channel));
     }
+    let (_, channel) = link.as_ref().expect("just opened");
+    let confirmation = channel
+        .basic_publish(
+            EXCHANGE.into(),
+            "".into(),
+            BasicPublishOptions::default(),
+            body,
+            lapin::BasicProperties::default()
+                .with_content_type("application/json".into())
+                .with_delivery_mode(2), // persistent
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .await
+        .map_err(|e| e.to_string())?;
+    if confirmation.is_nack() {
+        return Err("broker refused the event".into());
+    }
+    Ok(())
 }
 
 /// Connection + channel with the fanout exchange declared.
@@ -148,13 +166,10 @@ async fn open(url: &str) -> Result<(lapin::Connection, lapin::Channel), lapin::E
 #[async_trait]
 impl EventPublisher for RabbitMqPublisher {
     async fn publish(&self, event: PaymentEvent) {
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            let body = serde_json::to_vec(&event).expect("PaymentEvent serializes");
-            if let Err(e) = inner.send(&body).await {
-                tracing::error!(payment_id = %event.payment_id, "payment event not published: {e}");
-            }
-        });
+        let payment_id = event.payment_id;
+        if let Err(e) = self.queue.try_send(event) {
+            tracing::error!(%payment_id, "payment event dropped: {e}");
+        }
     }
 }
 
@@ -165,8 +180,16 @@ pub fn decode(body: &[u8]) -> Option<PaymentEvent> {
         .ok()
 }
 
-/// Redeliveries of a failing message before it is acked (dropped) and logged.
+/// Retries of a failing event before it is acked (dropped) and logged.
 pub const MAX_REDELIVERIES: u32 = 3;
+
+/// Production base delay: retries wait 2, 4 and 8 seconds.
+pub const RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Wait before retry number `attempt` (1-based): 2, 4, 8 × `base`.
+pub fn retry_delay(attempt: u32, base: std::time::Duration) -> std::time::Duration {
+    base * 2u32.pow(attempt)
+}
 
 /// Declares `queue` and binds it to the exchange. Durable for production;
 /// `auto_delete` (tests) makes a throwaway queue that goes with its consumer.
@@ -210,21 +233,27 @@ pub async fn declare_queue(
 }
 
 /// Binds `queue` to the exchange and hands every event to `subscriber`.
-/// On a subscriber error the event is nacked and requeued; after
-/// `MAX_REDELIVERIES` it is acked and logged so it can't loop forever.
+/// On a subscriber error the event stays unacked and is retried after
+/// 2, 4 and 8 × `retry_base`; after `MAX_REDELIVERIES` retries it is acked and
+/// logged so it can't loop forever. Retrying here (not nack + requeue) keeps
+/// the count right when several consumers share the queue, and a crash while
+/// waiting still gives the unacked event back to RabbitMQ.
 /// Runs until the connection drops; the caller restarts it.
 pub async fn consume(
     amqp_url: &str,
     queue: &str,
     auto_delete: bool,
+    retry_base: std::time::Duration,
     subscriber: Arc<dyn EventSubscriber>,
 ) -> Result<(), lapin::Error> {
     use futures_lite::StreamExt;
-    use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions};
+    use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicQosOptions};
     use lapin::types::FieldTable;
 
     let (_connection, channel) = open(amqp_url).await?;
     bind_queue(&channel, queue, auto_delete).await?;
+    // One unacked event per consumer, so RabbitMQ hands the next one to a free consumer.
+    channel.basic_qos(1, BasicQosOptions::default()).await?;
     let mut deliveries = channel
         .basic_consume(
             queue.into(),
@@ -233,38 +262,21 @@ pub async fn consume(
             FieldTable::default(),
         )
         .await?;
-    // Failures per message body. shortcut: in memory, so a restart resets the
-    // count (still bounded); fine for one consumer per queue.
-    let mut failures: std::collections::HashMap<Vec<u8>, u32> = Default::default();
     while let Some(delivery) = deliveries.next().await {
         let delivery = delivery?;
-        let Some(event) = decode(&delivery.data) else {
-            delivery.ack(BasicAckOptions::default()).await?;
-            continue;
-        };
-        match subscriber.on_event(&event).await {
-            Ok(()) => {
-                failures.remove(&delivery.data);
-                delivery.ack(BasicAckOptions::default()).await?;
-            }
-            Err(e) => {
-                let count = failures.entry(delivery.data.clone()).or_default();
-                *count += 1;
-                if *count > MAX_REDELIVERIES {
-                    tracing::error!(payment_id = %event.payment_id, "giving up on event after {MAX_REDELIVERIES} redeliveries: {e}");
-                    failures.remove(&delivery.data);
-                    delivery.ack(BasicAckOptions::default()).await?;
-                } else {
-                    tracing::warn!(payment_id = %event.payment_id, attempt = *count, "requeueing event: {e}");
-                    delivery
-                        .nack(BasicNackOptions {
-                            requeue: true,
-                            ..Default::default()
-                        })
-                        .await?;
+        if let Some(event) = decode(&delivery.data) {
+            let mut attempt = 0;
+            while let Err(e) = subscriber.on_event(&event).await {
+                if attempt == MAX_REDELIVERIES {
+                    tracing::error!(payment_id = %event.payment_id, "giving up on event after {MAX_REDELIVERIES} retries: {e}");
+                    break;
                 }
+                attempt += 1;
+                tracing::warn!(payment_id = %event.payment_id, attempt, "retrying event: {e}");
+                tokio::time::sleep(retry_delay(attempt, retry_base)).await;
             }
         }
+        delivery.ack(BasicAckOptions::default()).await?;
     }
     Ok(())
 }
@@ -308,5 +320,14 @@ mod tests {
         publisher.publish(event()).await;
         publisher.publish(event()).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn retries_wait_twice_as_long_each_time() {
+        let base = std::time::Duration::from_secs(1);
+        assert_eq!(
+            [1, 2, 3].map(|attempt| retry_delay(attempt, base)),
+            [2, 4, 8].map(std::time::Duration::from_secs)
+        );
     }
 }

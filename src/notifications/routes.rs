@@ -37,7 +37,7 @@ fn current_customer(headers: &HeaderMap) -> AppResult<Uuid> {
     ),
     tag = "notifications"
 )]
-async fn list(
+pub(crate) async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Json<Vec<Notification>>> {
