@@ -51,34 +51,152 @@ pub const EXCHANGE: &str = "paylink.payment_events";
 
 /// Publishes payment events to RabbitMQ. Connects lazily and reconnects after
 /// a failure; a publish failure is logged, never returned (hard case #5).
-pub struct RabbitMqPublisher {}
+/// The send runs in the background, so a slow or dead broker never delays
+/// the payment that published.
+#[derive(Clone)]
+pub struct RabbitMqPublisher {
+    inner: Arc<PublisherInner>,
+}
+
+struct PublisherInner {
+    url: String,
+    /// Connection kept next to its channel so it isn't dropped.
+    link: tokio::sync::Mutex<Option<(lapin::Connection, lapin::Channel)>>,
+}
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl RabbitMqPublisher {
-    pub fn new(_amqp_url: impl Into<String>) -> Self {
-        Self {}
+    pub fn new(amqp_url: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new(PublisherInner {
+                url: amqp_url.into(),
+                link: tokio::sync::Mutex::new(None),
+            }),
+        }
     }
+}
+
+impl PublisherInner {
+    async fn send(&self, body: &[u8]) -> Result<(), String> {
+        use lapin::options::BasicPublishOptions;
+        let mut link = self.link.lock().await;
+        if link.is_none() {
+            let opened = tokio::time::timeout(CONNECT_TIMEOUT, open(&self.url))
+                .await
+                .map_err(|_| "connect timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+            *link = Some(opened);
+        }
+        let (_, channel) = link.as_ref().expect("just opened");
+        let sent = channel
+            .basic_publish(
+                EXCHANGE.into(),
+                "".into(),
+                BasicPublishOptions::default(),
+                body,
+                lapin::BasicProperties::default()
+                    .with_content_type("application/json".into())
+                    .with_delivery_mode(2), // persistent
+            )
+            .await;
+        if let Err(e) = sent {
+            *link = None; // reconnect next time
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Connection + channel with the fanout exchange declared.
+async fn open(url: &str) -> Result<(lapin::Connection, lapin::Channel), lapin::Error> {
+    use lapin::options::ExchangeDeclareOptions;
+    let connection =
+        lapin::Connection::connect(url, lapin::ConnectionProperties::default()).await?;
+    let channel = connection.create_channel().await?;
+    channel
+        .exchange_declare(
+            EXCHANGE.into(),
+            lapin::ExchangeKind::Fanout,
+            ExchangeDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            lapin::types::FieldTable::default(),
+        )
+        .await?;
+    Ok((connection, channel))
 }
 
 #[async_trait]
 impl EventPublisher for RabbitMqPublisher {
-    async fn publish(&self, _event: PaymentEvent) {
-        todo!()
+    async fn publish(&self, event: PaymentEvent) {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let body = serde_json::to_vec(&event).expect("PaymentEvent serializes");
+            if let Err(e) = inner.send(&body).await {
+                tracing::error!(payment_id = %event.payment_id, "payment event not published: {e}");
+            }
+        });
     }
 }
 
 /// A message body back into an event; None (and a log line) if it isn't one.
-pub fn decode(_body: &[u8]) -> Option<PaymentEvent> {
-    todo!()
+pub fn decode(body: &[u8]) -> Option<PaymentEvent> {
+    serde_json::from_slice(body)
+        .map_err(|e| tracing::warn!("dropping a message that isn't a PaymentEvent: {e}"))
+        .ok()
 }
 
 /// Binds `queue` to the exchange and hands every event to `subscriber`.
 /// Runs until the connection drops; the caller restarts it.
 pub async fn consume(
-    _amqp_url: &str,
-    _queue: &str,
-    _subscriber: Arc<dyn EventSubscriber>,
+    amqp_url: &str,
+    queue: &str,
+    subscriber: Arc<dyn EventSubscriber>,
 ) -> Result<(), lapin::Error> {
-    todo!()
+    use futures_lite::StreamExt;
+    use lapin::options::{
+        BasicAckOptions, BasicConsumeOptions, QueueBindOptions, QueueDeclareOptions,
+    };
+    use lapin::types::FieldTable;
+
+    let (_connection, channel) = open(amqp_url).await?;
+    channel
+        .queue_declare(
+            queue.into(),
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    channel
+        .queue_bind(
+            queue.into(),
+            EXCHANGE.into(),
+            "".into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+    let mut deliveries = channel
+        .basic_consume(
+            queue.into(),
+            "paylink".into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+    while let Some(delivery) = deliveries.next().await {
+        let delivery = delivery?;
+        if let Some(event) = decode(&delivery.data) {
+            subscriber.on_event(&event).await;
+        }
+        delivery.ack(BasicAckOptions::default()).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
