@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::audit::{self, ActorType, AuditEntry};
 use crate::shared::clock::Clock;
 use crate::shared::error::{AppError, AppResult};
 use crate::shared::money::{Money, dec, round_egp};
@@ -99,7 +100,9 @@ impl FeeCalculator for PromotionFee {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, utoipa::ToSchema,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FeeType {
@@ -110,13 +113,23 @@ pub enum FeeType {
 
 /// One `fee_rules` row. Tiered rules use `fixed_amount` as the fee up to the
 /// threshold and `tier_above_fee` over it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct FeeRule {
     pub fee_type: FeeType,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub fixed_amount: Option<Money>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub percentage_rate: Option<Money>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub min_fee: Option<Money>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub tier_threshold: Option<Money>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub tier_above_fee: Option<Money>,
 }
 
@@ -214,6 +227,87 @@ struct ServiceFeeRow {
     #[sqlx(flatten)]
     rule: FeeRule,
     promotion_active: bool,
+}
+
+/// FR-24: an admin replaces a service's fee rule (or adds one). The next
+/// `quote` reads it, so no restart is needed. A rule missing a value its fee
+/// type needs, a negative value or a rate above 100% is a 400 and changes
+/// nothing. Audited in the same transaction.
+pub async fn set_fee_rule(
+    db: &PgPool,
+    admin: Uuid,
+    service_id: Uuid,
+    rule: FeeRule,
+) -> AppResult<FeeRule> {
+    rule.to_calculator().map_err(|_| {
+        AppError::BadRequest(format!("{:?} fee rule is missing a value", rule.fee_type))
+    })?;
+    let values = [
+        rule.fixed_amount,
+        rule.percentage_rate,
+        rule.min_fee,
+        rule.tier_threshold,
+        rule.tier_above_fee,
+    ];
+    if values.iter().flatten().any(|v| *v < Money::ZERO) {
+        return Err(AppError::BadRequest(
+            "fee values must not be negative".into(),
+        ));
+    }
+    if rule.percentage_rate.is_some_and(|rate| rate > dec!(1)) {
+        return Err(AppError::BadRequest(
+            "percentage_rate is a fraction: 0.015 means 1.5%".into(),
+        ));
+    }
+
+    let mut tx = db.begin().await?;
+    let service: Option<Uuid> = sqlx::query_scalar("SELECT id FROM biller_services WHERE id = $1")
+        .bind(service_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if service.is_none() {
+        return Err(AppError::NotFound(format!("biller service {service_id}")));
+    }
+    let rule_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO fee_rules (biller_service_id, fee_type, fixed_amount, percentage_rate,
+                                min_fee, tier_threshold, tier_above_fee)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (biller_service_id) DO UPDATE SET
+             fee_type = EXCLUDED.fee_type,
+             fixed_amount = EXCLUDED.fixed_amount,
+             percentage_rate = EXCLUDED.percentage_rate,
+             min_fee = EXCLUDED.min_fee,
+             tier_threshold = EXCLUDED.tier_threshold,
+             tier_above_fee = EXCLUDED.tier_above_fee,
+             updated_at = now()
+         RETURNING id",
+    )
+    .bind(service_id)
+    .bind(rule.fee_type)
+    .bind(rule.fixed_amount)
+    .bind(rule.percentage_rate)
+    .bind(rule.min_fee)
+    .bind(rule.tier_threshold)
+    .bind(rule.tier_above_fee)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        AuditEntry {
+            actor_account_id: Some(admin),
+            actor_type: ActorType::User,
+            action: "FEE_RULE_UPDATED".into(),
+            entity_type: "FEE_RULE".into(),
+            entity_id: rule_id,
+            reason: format!(
+                "admin set a {:?} fee for service {service_id}",
+                rule.fee_type
+            ),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(rule)
 }
 
 #[cfg(test)]
