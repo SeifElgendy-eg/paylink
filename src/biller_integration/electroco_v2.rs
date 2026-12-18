@@ -367,6 +367,16 @@ mod tests {
         assert_eq!(quote.customer_name.as_deref(), Some("Ahmed Ali"));
     }
 
+    // Contract: a refused inquiry is BadResponse("<code> <message>").
+    #[test]
+    fn refused_inquiry_is_bad_response_with_code_and_message() {
+        let body = json!({"errorCode": "E100", "errorMessage": "Meter not found"});
+        match parse_quote(422, &body) {
+            Err(BillerError::BadResponse(text)) => assert_eq!(text, "E100 Meter not found"),
+            other => panic!("expected BadResponse, got {other:?}"),
+        }
+    }
+
     // ------------------------------------------------ over HTTP
 
     /// A fake ElectroCo v2 that only answers PAID when the signature matches.
