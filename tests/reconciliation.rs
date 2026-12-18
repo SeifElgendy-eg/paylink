@@ -7,6 +7,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::*;
 use http_body_util::BodyExt;
+use paylink::accounts_wallet::AccountRole;
+use paylink::accounts_wallet::auth::{TEST_JWT_SECRET, issue_token};
 use paylink::app::{AppState, build_router};
 use paylink::payment_processing::PaymentStatus;
 use serde_json::{Value, json};
@@ -23,7 +25,14 @@ async fn call(
 ) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(uri);
     if let Some(id) = actor {
-        req = req.header("x-account-id", id.to_string());
+        // A login token for this account with its stored role.
+        let role: AccountRole = sqlx::query_scalar("SELECT role FROM accounts WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let token = issue_token(TEST_JWT_SECRET, id, role, chrono::Utc::now());
+        req = req.header("authorization", format!("Bearer {token}"));
     }
     let req = match body {
         Some(b) => req
@@ -166,6 +175,22 @@ async fn only_support_or_admin_may_use_reconciliation(pool: PgPool) {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// The old X-Account-Id stand-in could be forged to act as support.
+#[sqlx::test]
+async fn a_bare_account_id_header_is_not_a_login(pool: PgPool) {
+    let support = insert_support(&pool, "01000000009").await;
+    let res = build_router(AppState::from_pool(pool))
+        .oneshot(
+            Request::get("/reconciliation/reports")
+                .header("x-account-id", support.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
 #[sqlx::test]
 async fn resolving_a_missing_discrepancy_is_404(pool: PgPool) {
     let support = insert_support(&pool, "01000000005").await;
@@ -184,7 +209,6 @@ async fn resolving_a_missing_discrepancy_is_404(pool: PgPool) {
 // Needs Track 1's `audit::record` (still `todo!()`): resolving is a support
 // action, so it writes an audit row in the same transaction (AGENTS rule 4).
 #[sqlx::test]
-#[ignore = "un-ignore when Track 1's audit::record is merged"]
 async fn support_resolves_a_discrepancy_once_and_it_is_audited(pool: PgPool) {
     let support = insert_support(&pool, "01000000006").await;
     let customer = insert_customer(&pool, "01000000007").await;
