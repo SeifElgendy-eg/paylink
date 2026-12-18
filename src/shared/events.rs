@@ -25,6 +25,12 @@ pub struct PaymentEvent {
     pub occurred_at: DateTime<Utc>,
 }
 
+/// Use the one in `AppState::events`.
+///
+/// Publish only AFTER the payment's database transaction has committed. The
+/// notification consumer treats "payment doesn't exist" as permanent and drops
+/// the event, so an event published inside a still-open transaction can arrive
+/// before the payment row is visible and the customer never gets an SMS.
 #[async_trait]
 pub trait EventPublisher: Send + Sync {
     /// Must never block or fail the payment. Log errors, don't return them up.

@@ -98,7 +98,9 @@ and GitHub doesn't let him approve his own PRs — any teammate approves those.
 8. **Biller-specific code lives only in `src/biller_integration/`** + config
    (NFR-4). Everything else sees only `BillerResult`.
 9. **Notifications never block or roll back a payment** — they go through the
-   `EventPublisher` (hard case #5).
+   `EventPublisher` in `state.events` (hard case #5). **Publish only after
+   the transaction commits**: the consumer drops events whose payment it can't
+   find, so publishing inside an open transaction loses the SMS.
 10. **Limits and fees are read at runtime** from `fraud_rules` / `fee_rules` /
     `promotions` (FR-24) — never hard-coded.
 11. **No time-dependent test may sleep.** Use `shared::clock::FixedClock`.
