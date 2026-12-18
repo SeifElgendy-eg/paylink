@@ -4,6 +4,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 # Migrations are embedded into the binary at compile time (sqlx::migrate!).
 COPY migrations/ migrations/
+COPY seed/ seed/
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

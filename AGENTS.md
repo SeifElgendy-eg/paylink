@@ -111,9 +111,14 @@ and GitHub doesn't let him approve his own PRs — any teammate approves those.
     plus `InMemoryPublisher` and `FixedClock`. Code depends on the traits
     (`WalletService`, `FeeService`, `FraudChecker`, `BillerAdapter`,
     `EventPublisher`), never on another track's concrete struct.
-14. **Shared test data** (billers, services, fee rules, fraud limits) comes
-    from the seed migration owned by Track 2. Don't invent your own billers in
-    tests — use the seeded ones.
+14. **Shared data.** The 4 default fraud rules come from migration 0008, so
+    every database (and every `#[sqlx::test]`) has them. The demo billers,
+    services and fee rules are NOT a migration: they live in
+    `seed/demo_catalog.sql`, applied at startup when `SEED_DEMO_DATA=true`
+    (docker-compose sets it). A test that needs them calls
+    `biller_catalog::seed_demo(&pool)`; a test that inserts its own biller
+    must not reuse the codes ELECTROCO, AQUACO, TOPUPNET or NETCO together
+    with `seed_demo`.
 
 ---
 

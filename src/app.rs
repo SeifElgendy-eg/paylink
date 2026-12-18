@@ -66,6 +66,7 @@ impl AppState {
     crate::accounts_wallet::routes::block,
     crate::accounts_wallet::routes::wallet_me,
     crate::accounts_wallet::routes::top_up,
+    crate::biller_catalog::routes::get_billers,
     crate::notifications::routes::list,
     crate::reconciliation::routes::run,
     crate::reconciliation::routes::reports,
