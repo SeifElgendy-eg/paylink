@@ -52,7 +52,7 @@ async fn unknown_path_returns_404() {
 #[tokio::test]
 async fn state_hands_out_its_event_publisher() {
     use paylink::payment_processing::PaymentStatus;
-    use paylink::shared::events::{EventPublisher, PaymentEvent};
+    use paylink::shared::events::PaymentEvent;
 
     let events = InMemoryPublisher::default();
     let state = test_state(events.clone());
