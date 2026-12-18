@@ -51,7 +51,8 @@ async fn completed_payment_sends_sms_and_push(pool: PgPool) {
             "PAY-N-1",
             PaymentStatus::Completed,
         ))
-        .await;
+        .await
+        .unwrap();
 
     let rows = rows(&pool).await;
     assert_eq!(rows.len(), 2);
@@ -94,7 +95,8 @@ async fn states_nobody_is_told_about_write_nothing(pool: PgPool) {
             "PAY-N-2",
             PaymentStatus::SentToBiller,
         ))
-        .await;
+        .await
+        .unwrap();
 
     assert!(rows(&pool).await.is_empty());
     assert_eq!(sms.attempts(), 0);
@@ -112,7 +114,8 @@ async fn failed_notification_is_retried_when_due_and_sent(pool: PgPool) {
 
     notifier
         .on_event(&event(payment, customer, "PAY-N-3", PaymentStatus::Failed))
-        .await;
+        .await
+        .unwrap();
     assert!(
         rows(&pool)
             .await
@@ -166,10 +169,12 @@ async fn get_notifications_lists_only_the_customers_own(pool: PgPool) {
     let notifier = subscriber(&pool, &FakeSms::default(), &FixedClock::at(start_time()));
     notifier
         .on_event(&event(pay_a, alice, "PAY-A", PaymentStatus::Completed))
-        .await;
+        .await
+        .unwrap();
     notifier
         .on_event(&event(pay_b, bob, "PAY-B", PaymentStatus::Completed))
-        .await;
+        .await
+        .unwrap();
 
     let (status, body) = get(
         build_router(AppState::from_pool(pool)),
@@ -213,8 +218,8 @@ async fn repeated_event_creates_no_duplicate_rows_or_sends(pool: PgPool) {
     let notifier = subscriber(&pool, &sms, &FixedClock::at(start_time()));
     let event = event(payment, customer, "PAY-N-DUP", PaymentStatus::Completed);
 
-    notifier.on_event(&event).await;
-    notifier.on_event(&event).await;
+    notifier.on_event(&event).await.unwrap();
+    notifier.on_event(&event).await.unwrap();
 
     assert_eq!(rows(&pool).await.len(), 2, "one SMS + one push");
     assert_eq!(sms.attempts(), 2, "each sent once");
@@ -310,7 +315,8 @@ async fn new_rows_are_due_for_retry_before_the_first_send(pool: PgPool) {
             "PAY-N-DUE",
             PaymentStatus::Completed,
         ))
-        .await;
+        .await
+        .unwrap();
 
     let seen = probe.1.lock().unwrap().clone();
     assert_eq!(seen, vec![Some(start_time() + RETRY_AFTER); 2]);

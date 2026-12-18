@@ -74,7 +74,8 @@ async fn sms_down_payment_stays_completed_retried_3_times_then_undelivered(pool:
             "PAY-HC5",
             PaymentStatus::Completed,
         ))
-        .await;
+        .await
+        .unwrap();
 
     // Payment untouched.
     assert_eq!(snapshot(&pool, payment).await, before);
