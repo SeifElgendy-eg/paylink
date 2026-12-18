@@ -11,11 +11,9 @@
 //! Each state happens at most once, so history = one timestamp column per
 //! state on the payments row (no history table). See docs/design ER note.
 
-
 pub mod routes;
 mod state;
 
-// Add near the top of src/payment_processing/mod.rs:
 use chrono::{DateTime, Utc};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,12 +29,36 @@ pub struct PaymentTimeline {
 }
 
 impl PaymentTimeline {
-    pub fn stamp(&mut self, _status: PaymentStatus, _at: DateTime<Utc>) {
-        todo!("Track 3: TDD this")
+    pub fn stamp(&mut self, status: PaymentStatus, at: DateTime<Utc>) {
+        match status {
+            PaymentStatus::Initiated => self.initiated_at = Some(at),
+            PaymentStatus::FundsHeld => self.funds_held_at = Some(at),
+            PaymentStatus::SentToBiller => self.sent_to_biller_at = Some(at),
+            PaymentStatus::Completed => self.completed_at = Some(at),
+            PaymentStatus::Failed => self.failed_at = Some(at),
+            PaymentStatus::Unknown => self.unknown_at = Some(at),
+            PaymentStatus::Rejected => self.rejected_at = Some(at),
+            PaymentStatus::Refunded => self.refunded_at = Some(at),
+        }
     }
 
     pub fn history(&self) -> Vec<(PaymentStatus, DateTime<Utc>)> {
-        todo!("Track 3: TDD this")
+        let mut entries: Vec<(PaymentStatus, DateTime<Utc>)> = [
+            (PaymentStatus::Initiated, self.initiated_at),
+            (PaymentStatus::FundsHeld, self.funds_held_at),
+            (PaymentStatus::SentToBiller, self.sent_to_biller_at),
+            (PaymentStatus::Completed, self.completed_at),
+            (PaymentStatus::Failed, self.failed_at),
+            (PaymentStatus::Unknown, self.unknown_at),
+            (PaymentStatus::Rejected, self.rejected_at),
+            (PaymentStatus::Refunded, self.refunded_at),
+        ]
+        .into_iter()
+        .filter_map(|(status, ts)| ts.map(|t| (status, t)))
+        .collect();
+
+        entries.sort_by_key(|&(_, ts)| ts);
+        entries
     }
 }
 
@@ -145,8 +167,12 @@ mod tests {
     #[test]
     fn stamp_sets_matching_timestamp_column() {
         use chrono::TimeZone;
-        let t1 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
-        let t2 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 5).unwrap();
+        let t1 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 18, 10, 0, 0)
+            .unwrap();
+        let t2 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 18, 10, 0, 5)
+            .unwrap();
 
         let mut timeline = super::PaymentTimeline::default();
         timeline.stamp(Initiated, t1);
@@ -160,10 +186,18 @@ mod tests {
     #[test]
     fn history_returns_stamped_states_sorted_by_time() {
         use chrono::TimeZone;
-        let t1 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
-        let t2 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 2).unwrap();
-        let t3 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 12).unwrap();
-        let t4 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 10, 1, 12).unwrap();
+        let t1 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 18, 10, 0, 0)
+            .unwrap();
+        let t2 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 18, 10, 0, 2)
+            .unwrap();
+        let t3 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 18, 10, 0, 12)
+            .unwrap();
+        let t4 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 18, 10, 1, 12)
+            .unwrap();
 
         let mut timeline = super::PaymentTimeline::default();
         // Stamp out of order to prove history() sorts by timestamp
@@ -183,5 +217,3 @@ mod tests {
         );
     }
 }
-
-
