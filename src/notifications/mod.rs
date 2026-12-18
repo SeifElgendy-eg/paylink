@@ -259,6 +259,15 @@ impl EventSubscriber for NotificationSubscriber {
     }
 }
 
+/// Queue the notification subscriber reads (bound to the payment-events exchange).
+pub const NOTIFICATION_QUEUE: &str = "paylink.notifications";
+
+/// Production wiring: consume payment events from `queue` into `subscriber`
+/// (reconnecting forever) and run its retry loop.
+pub fn spawn_workers(_subscriber: Arc<NotificationSubscriber>, _amqp_url: String, _queue: &str) {
+    todo!()
+}
+
 /// The logged-in customer's notifications, newest first.
 pub async fn list_for_account(
     db: &PgPool,
