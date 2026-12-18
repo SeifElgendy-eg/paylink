@@ -2,6 +2,14 @@
 //! Depends only on module traits (`WalletService`, `FeeService`, `FraudChecker`,
 //! `BillerAdapter`, `EventPublisher`, `Clock`) so every flow is testable with fakes.
 
+
+use crate::accounts_wallet::{LedgerEntryType, SYSTEM_ACCOUNT_ID, VerificationLevel, WalletService};
+use crate::biller_integration::{BillerOutcome, PaymentRequest};
+use crate::fraud_checks::{FraudChecker, FraudContext};
+use crate::payment_processing::{PaymentStatus, ResolutionSource};
+use crate::shared::clock::Clock;
+use crate::shared::events::{EventPublisher, PaymentEvent};
+
 use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -87,6 +95,56 @@ pub fn next_requery_at(retry_count: i16, now: DateTime<Utc>) -> Option<DateTime<
     Some(now + chrono::Duration::minutes(delay_mins))
 }
 
+pub struct PaymentDeps<'a> {
+    pub wallet: &'a dyn WalletService,
+    pub fees: &'a dyn FeeService,
+    pub fraud: &'a dyn FraudChecker,
+    pub biller: &'a dyn BillerAdapter,
+    pub events: &'a dyn EventPublisher,
+    pub clock: &'a dyn Clock,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecutePaymentInput {
+    pub customer_account_id: Uuid,
+    pub agent_account_id: Option<Uuid>,
+    pub biller_service_id: Uuid,
+    pub idempotency_key: String,
+    pub bill_amount: Money,
+    pub biller_input_data: Value,
+    pub verification_level: VerificationLevel,
+    pub is_blocked: bool,
+    pub blocked_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct PaymentRecord {
+    pub id: Uuid,
+    pub customer_account_id: Uuid,
+    pub agent_account_id: Option<Uuid>,
+    pub biller_service_id: Uuid,
+    pub reference: String,
+    pub idempotency_key: String,
+    pub request_hash: String,
+    pub bill_amount: Money,
+    pub service_fee: Money,
+    pub total_amount: Money,
+    pub status: PaymentStatus,
+    pub failure_reason: Option<String>,
+    pub biller_reference: Option<String>,
+    pub biller_response_code: Option<String>,
+    pub resolved_by: Option<ResolutionSource>,
+    pub retry_count: i16,
+    pub next_requery_at: Option<DateTime<Utc>>,
+}
+
+pub async fn execute_payment(
+    _db: &PgPool,
+    _input: ExecutePaymentInput,
+    _deps: &PaymentDeps<'_>,
+) -> AppResult<PaymentRecord> {
+    todo!("Track 3: TDD FR-9/10/12 execute_payment")
+}
 
 #[cfg(test)]
 mod tests {
@@ -263,5 +321,171 @@ mod tests {
 
         clock.advance(Duration::minutes(15));
         assert_eq!(next_requery_at(3, clock.now()), None);
+    }
+
+    async fn seeded_service_id(db: &PgPool) -> Uuid {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM biller_services LIMIT 1")
+            .fetch_one(db)
+            .await
+            .expect("migrations seed at least one biller_service")
+    }
+
+    fn sample_input(service_id: Uuid, key: &str, amount: Money) -> ExecutePaymentInput {
+        ExecutePaymentInput {
+            customer_account_id: SYSTEM_ACCOUNT_ID,
+            agent_account_id: None,
+            biller_service_id: service_id,
+            idempotency_key: key.into(),
+            bill_amount: amount,
+            biller_input_data: json!({"meter_number": "12345678"}),
+            verification_level: VerificationLevel::Verified,
+            is_blocked: false,
+            blocked_until: None,
+        }
+    }
+
+    #[sqlx::test]
+    async fn execute_payment_happy_path_captures_credits_fee_and_publishes_event(db: PgPool) {
+        use crate::shared::clock::FixedClock;
+        use crate::shared::events::InMemoryPublisher;
+        use crate::testing::{AllowAllFraud, FakeBiller, FakeBillerBehaviour, FakeFees, FakeWallet};
+        use chrono::TimeZone;
+
+        let service_id = seeded_service_id(&db).await;
+        let wallet = FakeWallet::with_balance(SYSTEM_ACCOUNT_ID, dec!(500.00));
+        let fees = FakeFees { fee: dec!(2.50) };
+        let biller = FakeBiller::new(FakeBillerBehaviour::Succeed);
+        let events = InMemoryPublisher::default();
+        let clock = FixedClock::at(chrono::Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap());
+
+        let deps = PaymentDeps {
+            wallet: &wallet,
+            fees: &fees,
+            fraud: &AllowAllFraud,
+            biller: &biller,
+            events: &events,
+            clock: &clock,
+        };
+
+        let payment = execute_payment(&db, sample_input(service_id, "key-1", dec!(100.00)), &deps)
+            .await
+            .unwrap();
+
+        assert_eq!(payment.status, PaymentStatus::Completed);
+        assert_eq!(payment.resolved_by, Some(ResolutionSource::Direct));
+        assert_eq!(payment.total_amount, dec!(102.50));
+        assert_eq!(*biller.pay_calls.lock().unwrap(), 1);
+
+        let published = events.published.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].status, PaymentStatus::Completed);
+    }
+
+    #[sqlx::test]
+    async fn idempotency_returns_first_result_and_rejects_different_body_with_409(db: PgPool) {
+        use crate::shared::clock::FixedClock;
+        use crate::shared::events::InMemoryPublisher;
+        use crate::testing::{AllowAllFraud, FakeBiller, FakeBillerBehaviour, FakeFees, FakeWallet};
+        use chrono::TimeZone;
+
+        let service_id = seeded_service_id(&db).await;
+        let wallet = FakeWallet::with_balance(SYSTEM_ACCOUNT_ID, dec!(500.00));
+        let fees = FakeFees { fee: dec!(2.50) };
+        let biller = FakeBiller::new(FakeBillerBehaviour::Succeed);
+        let events = InMemoryPublisher::default();
+        let clock = FixedClock::at(chrono::Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap());
+
+        let deps = PaymentDeps {
+            wallet: &wallet,
+            fees: &fees,
+            fraud: &AllowAllFraud,
+            biller: &biller,
+            events: &events,
+            clock: &clock,
+        };
+
+        let first = execute_payment(&db, sample_input(service_id, "dup-key", dec!(100.00)), &deps)
+            .await
+            .unwrap();
+        let second = execute_payment(&db, sample_input(service_id, "dup-key", dec!(100.00)), &deps)
+            .await
+            .unwrap();
+
+        assert_eq!(first.id, second.id);
+        assert_eq!(*biller.pay_calls.lock().unwrap(), 1);
+
+        let conflict = execute_payment(&db, sample_input(service_id, "dup-key", dec!(200.00)), &deps)
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, AppError::Conflict(_)));
+    }
+
+    #[sqlx::test]
+    async fn biller_refusal_transitions_failed_to_refunded_and_releases_hold(db: PgPool) {
+        use crate::shared::clock::FixedClock;
+        use crate::shared::events::InMemoryPublisher;
+        use crate::testing::{AllowAllFraud, FakeBiller, FakeBillerBehaviour, FakeFees, FakeWallet};
+        use chrono::TimeZone;
+
+        let service_id = seeded_service_id(&db).await;
+        let wallet = FakeWallet::with_balance(SYSTEM_ACCOUNT_ID, dec!(500.00));
+        let fees = FakeFees { fee: dec!(2.50) };
+        let biller = FakeBiller::new(FakeBillerBehaviour::Refuse {
+            code: "AQ-102".into(),
+        });
+        let events = InMemoryPublisher::default();
+        let clock = FixedClock::at(chrono::Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap());
+
+        let deps = PaymentDeps {
+            wallet: &wallet,
+            fees: &fees,
+            fraud: &AllowAllFraud,
+            biller: &biller,
+            events: &events,
+            clock: &clock,
+        };
+
+        let payment = execute_payment(&db, sample_input(service_id, "ref-key", dec!(100.00)), &deps)
+            .await
+            .unwrap();
+
+        assert_eq!(payment.status, PaymentStatus::Refunded);
+        assert_eq!(payment.biller_response_code.as_deref(), Some("AQ-102"));
+        assert_eq!(wallet.balance_of(SYSTEM_ACCOUNT_ID).available, dec!(500.00));
+        assert_eq!(wallet.balance_of(SYSTEM_ACCOUNT_ID).held, dec!(0));
+    }
+
+    #[sqlx::test]
+    async fn biller_timeout_transitions_to_unknown_keeps_hold_and_schedules_requery(db: PgPool) {
+        use crate::shared::clock::FixedClock;
+        use crate::shared::events::InMemoryPublisher;
+        use crate::testing::{AllowAllFraud, FakeBiller, FakeBillerBehaviour, FakeFees, FakeWallet};
+        use chrono::{Duration, TimeZone};
+
+        let service_id = seeded_service_id(&db).await;
+        let t0 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+        let wallet = FakeWallet::with_balance(SYSTEM_ACCOUNT_ID, dec!(500.00));
+        let fees = FakeFees { fee: dec!(2.50) };
+        let biller = FakeBiller::new(FakeBillerBehaviour::Timeout);
+        let events = InMemoryPublisher::default();
+        let clock = FixedClock::at(t0);
+
+        let deps = PaymentDeps {
+            wallet: &wallet,
+            fees: &fees,
+            fraud: &AllowAllFraud,
+            biller: &biller,
+            events: &events,
+            clock: &clock,
+        };
+
+        let payment = execute_payment(&db, sample_input(service_id, "to-key", dec!(100.00)), &deps)
+            .await
+            .unwrap();
+
+        assert_eq!(payment.status, PaymentStatus::Unknown);
+        assert_eq!(payment.next_requery_at, Some(t0 + Duration::minutes(1)));
+        assert_eq!(wallet.balance_of(SYSTEM_ACCOUNT_ID).held, dec!(102.50));
+        assert_eq!(events.published.lock().unwrap()[0].status, PaymentStatus::Unknown);
     }
 }
