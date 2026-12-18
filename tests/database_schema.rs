@@ -354,6 +354,12 @@ async fn promotion_must_end_after_it_starts(pool: PgPool) {
 
 #[sqlx::test]
 async fn fraud_rule_chain_order_is_unique(pool: PgPool) {
+    // Migration 0008 seeds the default rules; start from an empty table so
+    // this test checks only the constraint.
+    sqlx::query("DELETE FROM fraud_rules")
+        .execute(&pool)
+        .await
+        .unwrap();
     let insert = |rule_type: &'static str| {
         sqlx::query("INSERT INTO fraud_rules (rule_type, chain_order) VALUES ($1, 1)")
             .bind(rule_type)
