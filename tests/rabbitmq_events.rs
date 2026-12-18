@@ -196,9 +196,9 @@ async fn deliveries_until_settled(url: String, subscriber: Arc<Flaky>, expected:
     *subscriber.calls.lock().unwrap()
 }
 
-// A failure is nacked and requeued, so the event is handled once things recover.
+// A failure is retried after a wait, so the event is handled once things recover.
 #[tokio::test]
-async fn failed_delivery_is_requeued_and_handled_later() {
+async fn failed_delivery_is_retried_and_handled_later() {
     let Ok(url) = std::env::var("AMQP_URL") else {
         eprintln!("skipped: AMQP_URL not set");
         return;
