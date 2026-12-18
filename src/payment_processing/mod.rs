@@ -12,6 +12,7 @@
 //! state on the payments row (no history table). See docs/design ER note.
 
 pub mod routes;
+mod state;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,13 +42,10 @@ pub enum ResolutionSource {
 }
 
 impl PaymentStatus {
-    /// Section 2.5 rules. Track 3: TDD this (a test for every allowed AND
-    /// every forbidden transition), then implement the State pattern.
-    pub fn can_transition_to(self, _next: PaymentStatus) -> bool {
-        todo!("Track 3: TDD this")
+    pub fn can_transition_to(self, next: PaymentStatus) -> bool {
+        state::for_status(self).can_transition_to(next)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
