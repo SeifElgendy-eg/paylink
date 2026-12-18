@@ -31,11 +31,11 @@ Only Person 2 edits this file.
 - [x] `find_service` + `FeeService::quote` reading current rules from DB
 - [x] Fraud chain loaded from `fraud_rules` rows
 - [x] FR-7 `GET /billers` (services + required fields)
-- [ ] FR-6 `POST /admin/billers`, `PATCH /admin/billers/{id}` (+ audit)
-- [ ] FR-6 `POST /admin/services`, `PATCH /admin/services/{id}` (+ audit)
-- [ ] FR-24 `PUT /admin/fee-rules/{id}` — test: next inquiry uses new fee, no restart
+- [x] FR-6 `POST /admin/billers`, `PATCH /admin/billers/{id}` (+ audit)
+- [x] FR-6 `POST /admin/services`, `PATCH /admin/services/{id}` (+ audit)
+- [x] FR-24 `PUT /admin/fee-rules/{id}` — test: next inquiry uses new fee, no restart
 - [ ] FR-16 `POST /admin/promotions`
-- [ ] FR-24 `PUT /admin/fraud-rules` — test: new limit applies immediately
+- [x] FR-24 `PUT /admin/fraud-rules` — test: new limit applies immediately
 - [ ] FR-28 `GET /admin/reports/daily-totals` (payments, fees, commissions, failures per biller)
 
 ### Refunds — FR-27
@@ -54,6 +54,7 @@ Only Person 2 edits this file.
 - Refund approval needs `WalletService::credit` (Track 1) and `EventPublisher` (Track 4) — test with `FakeWallet` + `InMemoryPublisher` until they merge.
 
 ## Update log (newest first)
+- 2026-12-19 01:10 — FR-6 admin billers/services and FR-24 fee-rule + fraud-rule endpoints, each audited in the same transaction; OpenAPI entries for them and for the payment endpoints (branch `track-2/admin-endpoints`) · next: FR-16 promotions endpoint, refunds, daily totals
 - 2026-12-18 23:50 — Strategy and Chain of Responsibility pattern notes (`docs/report/`) · next: admin endpoints, refunds, daily totals
 - 2026-12-18 19:55 — fee strategies, fraud chain (from `fraud_rules`), `find_service`, `GET /billers`, migration 0008 (default fraud rules) + demo catalog seed (`SEED_DEMO_DATA`); done by Seif Eldin Elgendy with Claude while Person 2 is away (branch `track-2/fees-fraud-catalog`) · next: admin endpoints, refunds, daily totals
 
@@ -64,3 +65,4 @@ Only Person 2 edits this file.
 | 2026-12-18 | Seif Eldin Elgendy | Design | Claude Code (Opus 5.5) | "Seed the shared billers as Track 2's migration (AGENTS rule 14)" | Claude found many tests already insert a biller with code ELECTROCO, so a catalog migration would break them; proposed: fraud rules in migration 0008, billers/services/fees in `seed/demo_catalog.sql` applied at startup with `SEED_DEMO_DATA=true` | Fixed — rule 14 changed to match; tests call `seed_demo` when they need the catalog |
 | 2026-12-18 | Seif Eldin Elgendy | Test | Claude Code (Opus 5.5) | "Write the red tests for fees and fraud from section 5 and FR-16..19" | Boundary tests (200.00 vs 200.01, 4.99/10000.01, exactly at the daily limit, 6th payment in window) + DB tests for promotions and live rule edits (FR-24) | Accepted |
 | 2026-12-18 | Seif Eldin Elgendy | Implement | Claude Code (Opus 5.5) | "Make them green" | A stored rule missing a value now returns an error instead of silently charging 0.00 | Accepted — a missing value must not become a free payment |
+| 2026-12-19 | Seif Eldin Elgendy | Implement | Claude Code (Opus 5.5) | "Add the FR-6/FR-24 admin endpoints, audited, test-first" | PATCH/PUT bodies keep any field left out; fraud rules are checked as if enabled, so a disabled rule can't be saved without its limits and break the chain when switched back on | Accepted |

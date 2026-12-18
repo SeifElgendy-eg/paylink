@@ -37,18 +37,22 @@ pub fn router() -> Router<AppState> {
         .route("/callbacks/topupnet", post(topupnet_callback))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct InquiryRequest {
     pub biller_service_id: Uuid,
+    #[schema(value_type = Object)]
     pub fields: Value,
     /// Only for services where the customer chooses the amount (mobile top-up).
+    #[schema(value_type = Option<String>)]
     pub amount: Option<Money>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PayRequest {
     pub biller_service_id: Uuid,
+    #[schema(value_type = String)]
     pub bill_amount: Money,
+    #[schema(value_type = Object)]
     pub fields: Value,
     /// An agent paying at the counter names the customer; customers leave it out.
     pub customer_account_id: Option<Uuid>,
@@ -72,6 +76,19 @@ fn require_payer(user: &AuthUser) -> AppResult<()> {
 }
 
 /// FR-8: amount due (from the biller), service fee and total.
+#[utoipa::path(
+    post,
+    path = "/payments/inquiry",
+    tag = "payments",
+    request_body = InquiryRequest,
+    responses(
+        (status = 200, description = "Amount due, service fee and total", body = InquiryResponse),
+        (status = 400, description = "Bad fields or amount outside the service limits"),
+        (status = 401, description = "Not logged in"),
+        (status = 403, description = "Customers and agents only"),
+        (status = 404, description = "Service not found or disabled"),
+    )
+)]
 pub async fn inquiry(
     State(state): State<AppState>,
     user: AuthUser,
@@ -94,6 +111,20 @@ pub async fn inquiry(
 
 /// FR-9..12: hold → biller → capture, once per `Idempotency-Key`.
 /// A payment refused by a fraud rule answers 422 with the reason (FR-18).
+#[utoipa::path(
+    post,
+    path = "/payments",
+    tag = "payments",
+    request_body = PayRequest,
+    params(("Idempotency-Key" = String, Header, description = "Same key + same body returns the first result")),
+    responses(
+        (status = 201, description = "Payment created; the body is the payment record"),
+        (status = 401, description = "Not logged in"),
+        (status = 403, description = "Customers and agents only"),
+        (status = 409, description = "Idempotency-Key reused with a different body"),
+        (status = 422, description = "Refused by a fraud rule or not enough funds"),
+    )
+)]
 pub async fn pay(
     State(state): State<AppState>,
     user: AuthUser,
@@ -200,6 +231,16 @@ pub async fn topupnet_callback(
 }
 
 /// FR-20: GET /payments/{reference}
+#[utoipa::path(
+    get,
+    path = "/payments/{reference}",
+    tag = "payments",
+    params(("reference" = String, Path, description = "Payment reference, e.g. PAY-...")),
+    responses(
+        (status = 200, description = "Payment, its timeline and ledger entries"),
+        (status = 404, description = "Unknown reference"),
+    )
+)]
 pub async fn get_payment(
     State(state): State<AppState>,
     Path(reference): Path<String>,
