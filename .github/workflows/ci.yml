@@ -100,6 +100,21 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # Each mock under mock_billers/ is its own small crate (own Cargo.lock),
+      # so the root `cargo test` doesn't see it. One shared target dir = cached.
+      - name: Mock billers (fmt, lint, test)
+        env:
+          CARGO_TARGET_DIR: target/mocks
+        run: |
+          shopt -s nullglob
+          for manifest in mock_billers/*/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo fmt --check --manifest-path "$manifest"
+            cargo clippy --locked --all-targets --manifest-path "$manifest" -- -D warnings
+            cargo test --locked --manifest-path "$manifest"
+            echo "::endgroup::"
+          done
+
       # Runs the whole test suite once, with coverage instrumentation.
       - name: Test with coverage
         run: cargo llvm-cov --locked --ignore-filename-regex "$COVERAGE_IGNORE" --lcov --output-path lcov.info
