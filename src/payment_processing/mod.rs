@@ -47,3 +47,74 @@ impl PaymentStatus {
         todo!("Track 3: TDD this")
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::PaymentStatus;
+    use PaymentStatus::*;
+
+    const ALL_STATES: [PaymentStatus; 8] = [
+        Initiated,
+        FundsHeld,
+        SentToBiller,
+        Completed,
+        Failed,
+        Unknown,
+        Rejected,
+        Refunded,
+    ];
+
+    const ALLOWED_TRANSITIONS: [(PaymentStatus, PaymentStatus); 9] = [
+        (Initiated, FundsHeld),
+        (Initiated, Rejected),
+        (FundsHeld, SentToBiller),
+        (SentToBiller, Completed),
+        (SentToBiller, Failed),
+        (SentToBiller, Unknown),
+        (Unknown, Completed),
+        (Unknown, Failed),
+        (Failed, Refunded),
+    ];
+
+    #[test]
+    fn allowed_transitions_return_true() {
+        for (from, to) in ALLOWED_TRANSITIONS {
+            assert!(
+                from.can_transition_to(to),
+                "expected {from:?} -> {to:?} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_cannot_transition_directly_to_refunded() {
+        assert!(!Unknown.can_transition_to(Refunded));
+    }
+
+    #[test]
+    fn final_states_cannot_transition_to_anything() {
+        for final_state in [Completed, Rejected, Refunded] {
+            for next in ALL_STATES {
+                assert!(
+                    !final_state.can_transition_to(next),
+                    "expected final state {final_state:?} -> {next:?} to be forbidden"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_other_transitions_are_forbidden() {
+        for from in ALL_STATES {
+            for to in ALL_STATES {
+                if !ALLOWED_TRANSITIONS.contains(&(from, to)) {
+                    assert!(
+                        !from.can_transition_to(to),
+                        "expected {from:?} -> {to:?} to be forbidden"
+                    );
+                }
+            }
+        }
+    }
+}
