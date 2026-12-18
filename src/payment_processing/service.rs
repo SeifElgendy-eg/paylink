@@ -7,9 +7,9 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::biller_integration::BillerAdapter;
+use crate::biller_integration::{BillerAdapter, BillerError};
 use crate::fees_commissions::FeeService;
-use crate::shared::error::AppResult;
+use crate::shared::error::{AppError, AppResult};
 use crate::shared::money::Money;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,16 +23,34 @@ pub struct InquiryResponse {
 /// FR-8: ask the biller for the amount due (unless the customer supplied it,
 /// e.g. mobile top-up), then ask `FeeService` for the fee and total.
 pub async fn inquire_payment(
-    _db: &PgPool,
-    _service_id: Uuid,
-    _fields: &Value,
-    _supplied_amount: Option<Money>,
-    _biller: &dyn BillerAdapter,
-    _fees: &dyn FeeService,
+    db: &PgPool,
+    service_id: Uuid,
+    fields: &Value,
+    supplied_amount: Option<Money>,
+    biller: &dyn BillerAdapter,
+    fees: &dyn FeeService,
 ) -> AppResult<InquiryResponse> {
-    todo!("Track 3: TDD FR-8 inquiry")
-}
+    let (bill_amount, customer_name) = match supplied_amount {
+        Some(amount) => (amount, None),
+        None => {
+            let quote = biller.inquire(fields).await.map_err(|err| match err {
+                BillerError::BadResponse(msg) => AppError::BadRequest(msg),
+                BillerError::Timeout => AppError::Internal("biller inquiry timed out".into()),
+                BillerError::Unreachable(msg) => AppError::Internal(msg),
+            })?;
+            (quote.bill_amount, quote.customer_name)
+        }
+    };
 
+    let fee_quote = fees.quote(db, service_id, bill_amount).await?;
+
+    Ok(InquiryResponse {
+        bill_amount: fee_quote.bill_amount,
+        service_fee: fee_quote.service_fee,
+        total_amount: fee_quote.total_amount,
+        customer_name,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,7 +78,10 @@ mod tests {
         async fn pay(&self, _request: &PaymentRequest) -> Result<BillerResult, BillerError> {
             unreachable!()
         }
-        async fn query_status(&self, _payment_reference: &str) -> Result<BillerResult, BillerError> {
+        async fn query_status(
+            &self,
+            _payment_reference: &str,
+        ) -> Result<BillerResult, BillerError> {
             unreachable!()
         }
     }
