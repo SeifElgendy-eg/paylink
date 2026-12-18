@@ -36,7 +36,7 @@ async fn main() {
                 Arc::new(HttpSmsClient::from_env()),
                 Arc::new(SystemClock),
             );
-            spawn_workers(Arc::new(notifier), url, NOTIFICATION_QUEUE);
+            spawn_workers(Arc::new(notifier), url, NOTIFICATION_QUEUE, false);
         }
         Err(_) => tracing::warn!("AMQP_URL not set: notification workers not started"),
     }

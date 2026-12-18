@@ -31,9 +31,21 @@ pub trait EventPublisher: Send + Sync {
     async fn publish(&self, event: PaymentEvent);
 }
 
+/// A subscriber couldn't handle an event right now (e.g. its database is
+/// down). The consumer requeues the event and tries again, a few times.
+#[derive(Debug, thiserror::Error)]
+#[error("subscriber failed: {0}")]
+pub struct SubscriberError(pub String);
+
+impl From<sqlx::Error> for SubscriberError {
+    fn from(e: sqlx::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
 #[async_trait]
 pub trait EventSubscriber: Send + Sync {
-    async fn on_event(&self, event: &PaymentEvent);
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError>;
 }
 
 /// In-memory publisher for unit tests: records every published event.
@@ -153,25 +165,24 @@ pub fn decode(body: &[u8]) -> Option<PaymentEvent> {
         .ok()
 }
 
-/// Binds `queue` to the exchange and hands every event to `subscriber`.
-/// Runs until the connection drops; the caller restarts it.
-pub async fn consume(
-    amqp_url: &str,
-    queue: &str,
-    subscriber: Arc<dyn EventSubscriber>,
-) -> Result<(), lapin::Error> {
-    use futures_lite::StreamExt;
-    use lapin::options::{
-        BasicAckOptions, BasicConsumeOptions, QueueBindOptions, QueueDeclareOptions,
-    };
-    use lapin::types::FieldTable;
+/// Redeliveries of a failing message before it is acked (dropped) and logged.
+pub const MAX_REDELIVERIES: u32 = 3;
 
-    let (_connection, channel) = open(amqp_url).await?;
+/// Declares `queue` and binds it to the exchange. Durable for production;
+/// `auto_delete` (tests) makes a throwaway queue that goes with its consumer.
+async fn bind_queue(
+    channel: &lapin::Channel,
+    queue: &str,
+    auto_delete: bool,
+) -> Result<(), lapin::Error> {
+    use lapin::options::{QueueBindOptions, QueueDeclareOptions};
+    use lapin::types::FieldTable;
     channel
         .queue_declare(
             queue.into(),
             QueueDeclareOptions {
-                durable: true,
+                durable: !auto_delete,
+                auto_delete,
                 ..Default::default()
             },
             FieldTable::default(),
@@ -185,7 +196,35 @@ pub async fn consume(
             QueueBindOptions::default(),
             FieldTable::default(),
         )
-        .await?;
+        .await
+}
+
+/// Creates and binds `queue` without consuming (so events published next are kept).
+pub async fn declare_queue(
+    amqp_url: &str,
+    queue: &str,
+    auto_delete: bool,
+) -> Result<(), lapin::Error> {
+    let (_connection, channel) = open(amqp_url).await?;
+    bind_queue(&channel, queue, auto_delete).await
+}
+
+/// Binds `queue` to the exchange and hands every event to `subscriber`.
+/// On a subscriber error the event is nacked and requeued; after
+/// `MAX_REDELIVERIES` it is acked and logged so it can't loop forever.
+/// Runs until the connection drops; the caller restarts it.
+pub async fn consume(
+    amqp_url: &str,
+    queue: &str,
+    auto_delete: bool,
+    subscriber: Arc<dyn EventSubscriber>,
+) -> Result<(), lapin::Error> {
+    use futures_lite::StreamExt;
+    use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions};
+    use lapin::types::FieldTable;
+
+    let (_connection, channel) = open(amqp_url).await?;
+    bind_queue(&channel, queue, auto_delete).await?;
     let mut deliveries = channel
         .basic_consume(
             queue.into(),
@@ -194,12 +233,38 @@ pub async fn consume(
             FieldTable::default(),
         )
         .await?;
+    // Failures per message body. shortcut: in memory, so a restart resets the
+    // count (still bounded); fine for one consumer per queue.
+    let mut failures: std::collections::HashMap<Vec<u8>, u32> = Default::default();
     while let Some(delivery) = deliveries.next().await {
         let delivery = delivery?;
-        if let Some(event) = decode(&delivery.data) {
-            subscriber.on_event(&event).await;
+        let Some(event) = decode(&delivery.data) else {
+            delivery.ack(BasicAckOptions::default()).await?;
+            continue;
+        };
+        match subscriber.on_event(&event).await {
+            Ok(()) => {
+                failures.remove(&delivery.data);
+                delivery.ack(BasicAckOptions::default()).await?;
+            }
+            Err(e) => {
+                let count = failures.entry(delivery.data.clone()).or_default();
+                *count += 1;
+                if *count > MAX_REDELIVERIES {
+                    tracing::error!(payment_id = %event.payment_id, "giving up on event after {MAX_REDELIVERIES} redeliveries: {e}");
+                    failures.remove(&delivery.data);
+                    delivery.ack(BasicAckOptions::default()).await?;
+                } else {
+                    tracing::warn!(payment_id = %event.payment_id, attempt = *count, "requeueing event: {e}");
+                    delivery
+                        .nack(BasicNackOptions {
+                            requeue: true,
+                            ..Default::default()
+                        })
+                        .await?;
+                }
+            }
         }
-        delivery.ack(BasicAckOptions::default()).await?;
     }
     Ok(())
 }

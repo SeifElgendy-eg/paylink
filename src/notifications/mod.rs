@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
 use crate::shared::clock::Clock;
-use crate::shared::events::{EventSubscriber, PaymentEvent, consume};
+use crate::shared::events::{EventSubscriber, PaymentEvent, SubscriberError, consume};
 
 /// Retries after the first attempt, before a notification is UNDELIVERED (FR-23).
 pub const MAX_RETRIES: i16 = 3;
@@ -289,15 +289,17 @@ impl NotificationSubscriber {
 
 #[async_trait]
 impl EventSubscriber for NotificationSubscriber {
-    /// Errors are logged, never returned: a notification problem must not
-    /// reach the payment (hard case #5).
-    async fn on_event(&self, event: &PaymentEvent) {
+    /// A provider outage is not an error (the row is stored and retried).
+    /// A database error is returned so the consumer requeues the event; it
+    /// never reaches the payment, which published and moved on (hard case #5).
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
         let Some(message) = message_for(event) else {
-            return;
+            return Ok(());
         };
-        if let Err(e) = self.notify(event, &message).await {
+        self.notify(event, &message).await.map_err(|e| {
             tracing::error!(payment_id = %event.payment_id, "could not record notification: {e}");
-        }
+            e.into()
+        })
     }
 }
 
@@ -305,13 +307,18 @@ impl EventSubscriber for NotificationSubscriber {
 pub const NOTIFICATION_QUEUE: &str = "paylink.notifications";
 
 /// Production wiring: consume payment events from `queue` into `subscriber`
-/// (reconnecting forever) and run its retry loop.
-pub fn spawn_workers(subscriber: Arc<NotificationSubscriber>, amqp_url: String, queue: &str) {
+/// (reconnecting forever) and run its retry loop. `auto_delete` is for tests.
+pub fn spawn_workers(
+    subscriber: Arc<NotificationSubscriber>,
+    amqp_url: String,
+    queue: &str,
+    auto_delete: bool,
+) {
     let queue = queue.to_owned();
     let consumer = subscriber.clone();
     tokio::spawn(async move {
         loop {
-            match consume(&amqp_url, &queue, consumer.clone()).await {
+            match consume(&amqp_url, &queue, auto_delete, consumer.clone()).await {
                 Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
                 Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
             }
