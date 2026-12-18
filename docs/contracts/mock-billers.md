@@ -151,7 +151,15 @@ POST /send → {"to": "01012345678", "channel": "SMS", "message": "Payment PAY-.
 `?delay_ms=` works here too.
 
 ## NetCo — batch CSV (optional, internet) — Track 1
-File format: _(fill: columns)_ · Where it's dropped/read: _(fill)_
+Batch CSV over HTTP, mock on port 9005 (`NETCO_URL`). Every file is UTF-8 with a header row; amounts in pounds, 2 decimals. PayLink sends a batch of one line per payment, so the answer is immediate.
+- `GET /accounts/{account_number}` → `account_number,amount_due,customer_name`
+- `POST /batches` (`text/csv`): `reference,account_number,amount` → `reference,status,netco_ref,error_code` per line; `status` = `ACCEPTED` or `REJECTED` (e.g. `ACCOUNT_CLOSED`). A repeated reference gets its first answer again.
+- `GET /batches/{reference}` → the same result line, or `404` (never received).
+- Mock switches: `?force_fail=true` → 500, `?delay_ms=N`, account starting `CLOSED` → `REJECTED,,ACCOUNT_CLOSED`.
+```csv
+reference,account_number,amount
+PAY-20261218-0003,NET-42,250.00
+```
 
 ## Settlement files (reconciliation, hard case #7) — Track 4
 One CSV per biller per day, named `<biller code>-<YYYY-MM-DD>.csv`, UTF-8, header row first.

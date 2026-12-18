@@ -8,8 +8,7 @@ INSERT INTO billers (name, code, protocol, adapter_key, is_active) VALUES
     ('ElectroCo', 'ELECTROCO', 'REST_JSON', 'electroco_v1', true),
     ('AquaCo',    'AQUACO',    'SOAP_XML',  'aquaco',       true),
     ('TopUpNet',  'TOPUPNET',  'REST_ASYNC','topupnet',     true),
-    -- Optional batch biller: no adapter yet, so it stays hidden.
-    ('NetCo',     'NETCO',     'BATCH_FILE','netco',        false)
+    ('NetCo',     'NETCO',     'BATCH_CSV', 'netco',        true)
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO biller_services (biller_id, name, required_fields, min_amount, max_amount)
