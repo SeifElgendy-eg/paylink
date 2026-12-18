@@ -50,7 +50,7 @@ Only Person 4 edits this file.
 ### Deploy & performance
 - [x] Build images in CI, local deploy on `main` with health check + rollback (`cd.yml`; mock images auto-built from `mock_billers/*/Dockerfile`)
 - [x] Add each mock + RabbitMQ to `docker-compose.yml` as they're built (CI/CD pick them up)
-- [ ] Record the rollback for the demo: Actions → CD → Run workflow → tick "simulate bad release"
+- [x] Record the rollback for the demo: Actions → CD → Run workflow → tick "simulate bad release" — run 50405560178, `docs/report/rollback.md`
 - [x] Load test: 100 payments/sec for 60 s against the mocks (NFR-2), check balances after — passed, `docs/report/load-test.md`
 
 ### Docs
@@ -71,6 +71,7 @@ Only Person 4 edits this file.
 - Track 3: review and tick their sign-off box in `docs/contracts/mock-billers.md`.
 
 ## Update log (newest first)
+- 2026-12-19 01:25 — rollback recorded: CD run 50405560178 with `simulate_bad_release` failed health, skipped promote, rolled back to `:stable` (healthy) — `docs/report/rollback.md` (branch `track-4/load-test`) · next: demo video
 - 2026-12-19 01:15 — load test (NFR-2) passed: 6,000 payments at 100/s for 60 s, all COMPLETED, p99 17 ms, 0 restarts / pool errors, ledger checks clean; `scripts/load_test.py` + `docs/report/load-test.md` (branch `track-4/load-test`) · next: rollback recording, demo video
 - 2026-12-19 00:40 — hard case #8 done: NetCo (PR #31) changed only `src/biller_integration/` (adapter + factory line), its mock, compose and the demo seed · next: load test, rollback recording, demo video
 - 2026-12-18 23:30 — swapped the `X-Account-Id` stand-in for Track 1's login token, audited reconciliation runs, un-ignored the resolve test (branch `track-4/auth-swap`) · next: hard case #8, load test
