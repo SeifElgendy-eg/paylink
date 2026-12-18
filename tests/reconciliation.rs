@@ -123,6 +123,56 @@ async fn run_stores_a_report_and_get_lists_it(pool: PgPool) {
     assert_eq!(reports[0]["discrepancies"].as_array().unwrap().len(), 1);
 }
 
+// AGENTS rule 4: every support action writes an audit row, and FR-26 asks for
+// discrepancies to be logged in the audit log.
+#[sqlx::test]
+async fn running_reconciliation_is_audited_with_the_support_user(pool: PgPool) {
+    let support = insert_support(&pool, "01000000011").await;
+    let customer = insert_customer(&pool, "01000000012").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-R-1",
+        PaymentStatus::Completed,
+    )
+    .await;
+    insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-R-2",
+        PaymentStatus::Completed,
+    )
+    .await;
+
+    let (status, report) = call(
+        &pool,
+        Method::POST,
+        "/reconciliation/run",
+        Some(support),
+        Some(run_body(FILE)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+
+    let rows: Vec<(Option<Uuid>, String, String, Uuid, String)> = sqlx::query_as(
+        "SELECT actor_account_id, actor_type, action, entity_id, reason FROM audit_logs
+         WHERE entity_type = 'reconciliation_report'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let (actor, actor_type, action, entity, reason) = &rows[0];
+    assert_eq!(*actor, Some(support));
+    assert_eq!(actor_type, "USER");
+    assert_eq!(action, "RECONCILIATION_RUN");
+    assert_eq!(entity.to_string(), report["id"].as_str().unwrap());
+    assert!(reason.contains("1 discrepanc"), "{reason}");
+}
+
 #[sqlx::test]
 async fn bad_file_is_400_and_unknown_biller_is_404(pool: PgPool) {
     let support = insert_support(&pool, "01000000003").await;
