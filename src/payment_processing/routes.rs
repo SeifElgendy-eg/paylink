@@ -22,7 +22,8 @@ use crate::fees_commissions::DbFeeService;
 use crate::fraud_checks::FraudRuleChain;
 use crate::payment_processing::PaymentStatus;
 use crate::payment_processing::service::{
-    self, ExecutePaymentInput, InquiryResponse, PaymentDeps, PaymentDetails, PaymentRecord,
+    self, CallbackOutcome, ExecutePaymentInput, InquiryResponse, PaymentDeps, PaymentDetails,
+    PaymentRecord,
 };
 use crate::shared::clock::SystemClock;
 use crate::shared::error::{AppError, AppResult};
@@ -33,6 +34,7 @@ pub fn router() -> Router<AppState> {
         .route("/payments/inquiry", post(inquiry))
         .route("/payments", post(pay))
         .route("/payments/{reference}", get(get_payment))
+        .route("/callbacks/topupnet", post(topupnet_callback))
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +160,43 @@ pub async fn pay(
         ));
     }
     Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// FR-14: TopUpNet posts its async result here. A second callback for a
+/// payment that is already settled is ignored (`"duplicate": true`, hard case #6).
+#[utoipa::path(
+    post,
+    path = "/callbacks/topupnet",
+    request_body(
+        content = Object,
+        description = r#"{"transaction_id", "reference", "status": "success" | "failed", "error_code"}"#
+    ),
+    responses(
+        (status = 200, description = "Payment settled, or duplicate callback ignored"),
+        (status = 400, description = "Callback body TopUpNet would never send"),
+        (status = 404, description = "No payment with that reference"),
+    ),
+    tag = "payments"
+)]
+pub async fn topupnet_callback(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> AppResult<Json<CallbackOutcome>> {
+    let biller = BillerFactory::for_key("topupnet")
+        .ok_or_else(|| AppError::Internal("no adapter for topupnet".into()))?;
+    let clock = Arc::new(SystemClock);
+    let fees = DbFeeService::new(clock.clone());
+    let fraud = FraudRuleChain::load(&state.db).await?;
+    let deps = PaymentDeps {
+        wallet: &DbWallet,
+        fees: &fees,
+        fraud: &fraud,
+        biller: biller.as_ref(),
+        events: state.events.as_ref(),
+        clock: clock.as_ref(),
+    };
+    let outcome = service::handle_topupnet_callback(&state.db, &payload, &deps).await?;
+    Ok(Json(outcome))
 }
 
 /// FR-20: GET /payments/{reference}
