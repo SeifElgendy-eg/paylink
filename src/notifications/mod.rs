@@ -361,6 +361,37 @@ pub async fn list_for_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collects log output so a test can read it.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn missing_sms_url_falls_back_to_localhost_with_a_warning() {
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let url = tracing::subscriber::with_default(subscriber, || sms_url(None));
+        assert_eq!(url, "http://localhost:9004");
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("WARN") && logged.contains("SMS_URL"),
+            "{logged}"
+        );
+        assert_eq!(sms_url(Some("http://sms:1".into())), "http://sms:1");
+    }
     use axum::http::StatusCode;
     use axum::routing::post;
     use axum::{Json, Router};
