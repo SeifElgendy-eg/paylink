@@ -13,7 +13,7 @@ Only Person 4 edits this file.
 ## TODO
 
 ### Start now (Track 3's tests need these first)
-- [ ] Fill in `docs/contracts/mock-billers.md` with Track 3
+- [x] Fill in `docs/contracts/mock-billers.md` with Track 3 (Track 3 sign-off pending)
 - [ ] ElectroCo mock (REST/JSON) with `?delay_ms=` and `?force_fail=true`
 - [ ] AquaCo mock (SOAP/XML) with fault switches
 - [ ] TopUpNet mock — accepts, then POSTs callback to `/callbacks/topupnet` (can send it twice)
@@ -63,9 +63,10 @@ Only Person 4 edits this file.
 ---
 
 ## Blocked by / needs from others
-- _(none — DB is in CI now)_
+- Track 3: review and tick their sign-off box in `docs/contracts/mock-billers.md`.
 
 ## Update log (newest first)
+- 2026-12-18 10:30 — Mock biller contracts filled in: ElectroCo v1/v2, AquaCo SOAP, TopUpNet callback, SMS provider, settlement CSV, BillerResult mapping (branch `track-4/mock-contracts`) · next: mock billers
 - 2026-12-17 22:20 — CI/CD done by Shade + Claude (branch `track-4/ci-cd`): single CI runs + cache, coverage report vs 70%, image build + compose smoke test, CD with health check + automatic rollback, app runs migrations on startup. · next: mock billers
 
 ## Prompt log (reviewer copies these into `docs/prompt-log.md` on merge)
@@ -73,3 +74,4 @@ Only Person 4 edits this file.
 | Date | Author | Stage | Tool and model | Prompt | Summary of answer | Verdict (accepted, fixed, rejected) and why |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-17 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** Course needs a GitHub Actions pipeline that builds, lints, tests, reports coverage, builds images and deploys locally with health check + rollback.<br>**Task:** Set up CI/CD for the Rust/Axum app. | Single-run CI with cache, cargo-llvm-cov coverage (flag below 70%, switch to enforce later), image build + compose smoke test; CD on main pushes to GHCR, deploys, checks /health, promotes to :stable or rolls back; app runs migrations at startup. | **Fixed:** First design ran migrations normally, which would make a rollback fail (old release refuses a DB migrated by a newer one). Added `set_ignore_missing(true)` so the rolled-back version still starts. |
+| 2026-12-18 | Shade | Design | Claude (Claude Opus 5.5) | **Context:** Track 3's adapters and Track 4's mocks need one agreed wire format.<br>**Task:** Fill in `docs/contracts/mock-billers.md` with exact bodies for ElectroCo v1/v2, AquaCo SOAP, TopUpNet callback, SMS provider and settlement CSV, mapped to `BillerResult`. | Request/response examples per endpoint, a v1→v2 rename table, HMAC-SHA256 over the raw body, SOAP fault with `AQ-102`, TopUpNet `202` + callback, a reply→`BillerOutcome` table. | **Fixed:** the draft had no status query for AquaCo and TopUpNet, but `BillerAdapter::query_status` needs one for every biller, so `SOAPAction: Status` and `GET /topups/{reference}` were added. |
