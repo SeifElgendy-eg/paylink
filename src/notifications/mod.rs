@@ -223,12 +223,22 @@ impl NotificationSubscriber {
             .bind(event.customer_account_id)
             .fetch_one(&self.db)
             .await?;
-        let mut conn = self.db.acquire().await?;
+        // A redelivered event must not notify twice: per-payment lock, then
+        // insert only if this (payment, channel, message) isn't there yet.
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
+            .bind(event.payment_id)
+            .execute(&mut *tx)
+            .await?;
+        let mut new_rows = Vec::new();
         for channel in [Channel::Sms, Channel::Push] {
             // shortcut: push goes to the phone number too; no device tokens in the schema.
-            let id: Uuid = sqlx::query_scalar(
+            let id: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO notifications (payment_id, account_id, channel, recipient, message, status)
-                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                 SELECT $1, $2, $3, $4, $5, $6
+                 WHERE NOT EXISTS (SELECT 1 FROM notifications
+                                   WHERE payment_id = $1 AND channel = $3 AND message = $5)
+                 RETURNING id",
             )
             .bind(event.payment_id)
             .bind(event.customer_account_id)
@@ -236,8 +246,13 @@ impl NotificationSubscriber {
             .bind(&phone)
             .bind(message)
             .bind(NotificationStatus::Pending)
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *tx)
             .await?;
+            new_rows.extend(id.map(|id| (id, channel)));
+        }
+        tx.commit().await?;
+        let mut conn = self.db.acquire().await?;
+        for (id, channel) in new_rows {
             self.attempt(&mut conn, id, channel, &phone, message, 0)
                 .await?;
         }
