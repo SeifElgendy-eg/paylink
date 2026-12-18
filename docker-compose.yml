@@ -30,6 +30,7 @@ services:
       AQUACO_URL: http://aquaco-mock:9002
       TOPUPNET_URL: http://topupnet-mock:9003
       SMS_URL: http://sms-mock:9004
+      NETCO_URL: http://netco-mock:9005
       AMQP_URL: amqp://guest:guest@rabbitmq:5672/%2f
     ports:
       - "${APP_PORT}:${APP_PORT}"
@@ -45,6 +46,8 @@ services:
       topupnet-mock:
         condition: service_started
       sms-mock:
+        condition: service_started
+      netco-mock:
         condition: service_started
 
   rabbitmq:
@@ -67,6 +70,12 @@ services:
       ELECTROCO_V2_SECRET: ${ELECTROCO_V2_SECRET:-dev-secret}
     ports:
       - "9001:9001"
+
+  netco-mock:
+    build: mock_billers/netco
+    image: paylink-mock-netco:local
+    ports:
+      - "9005:9005"
 
   aquaco-mock:
     build: mock_billers/aquaco

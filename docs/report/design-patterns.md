@@ -203,9 +203,16 @@ doesn't fit `pay()` returning a final answer, so we added
 `BillerOutcome::Pending` and a separate `parse_callback`. Every adapter now has
 to think about a "pending" case even if its biller never sends one.
 
-**NetCo** (the batch CSV biller) is not on `main` at the time of writing. FR-15
-lists it as optional. If it lands, it is one more file implementing
-`BillerAdapter`, which is the point of the pattern.
+**NetCo** (the batch CSV biller, optional in FR-15) is built. It is one more
+file, `src/biller_integration/netco.rs`, implementing `BillerAdapter`: inquiry
+is `GET /accounts/{account_number}`, a payment is a one-line CSV batch
+(`reference,account_number,amount`) posted to `/batches`, and the status check
+is `GET /batches/{reference}`. Each CSV answer line is turned into the same
+`BillerResult` as every other biller. Apart from that file it needed one
+`"netco"` line in the factory, its mock in `mock_billers/netco/` and a row in
+the demo seed. Nothing in payments changed, which is the point of the pattern
+(and hard case #8). It was written on branch `track-1/netco`, which is being
+merged as we finish this document.
 
 ---
 
