@@ -41,13 +41,7 @@ services:
         condition: service_healthy
       electroco-mock:
         condition: service_started
-      netco-mock:
-    build: mock_billers/netco
-    image: paylink-mock-netco:local
-    ports:
-      - "9005:9005"
-
-  aquaco-mock:
+      aquaco-mock:
         condition: service_started
       topupnet-mock:
         condition: service_started
@@ -76,6 +70,12 @@ services:
       ELECTROCO_V2_SECRET: ${ELECTROCO_V2_SECRET:-dev-secret}
     ports:
       - "9001:9001"
+
+  netco-mock:
+    build: mock_billers/netco
+    image: paylink-mock-netco:local
+    ports:
+      - "9005:9005"
 
   aquaco-mock:
     build: mock_billers/aquaco
