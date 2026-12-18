@@ -263,15 +263,6 @@ pub async fn execute_payment(
         return Ok(record);
     }
 
-    deps.wallet
-        .hold(
-            &mut tx,
-            input.customer_account_id,
-            fee_quote.total_amount,
-            payment_id,
-        )
-        .await?;
-
     sqlx::query(
         "INSERT INTO payments (
             id, customer_account_id, agent_account_id, biller_service_id,
@@ -298,6 +289,17 @@ pub async fn execute_payment(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+
+    // After the payment row: the HOLD ledger entry references it (foreign key).
+    // Same transaction, so a failed hold (not enough money) undoes the insert.
+    deps.wallet
+        .hold(
+            &mut tx,
+            input.customer_account_id,
+            fee_quote.total_amount,
+            payment_id,
+        )
+        .await?;
 
     tx.commit().await?;
 
