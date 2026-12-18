@@ -17,6 +17,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::accounts_wallet::VerificationLevel;
+use crate::audit::{self, ActorType, AuditEntry};
 use crate::shared::error::{AppError, AppResult};
 use crate::shared::money::Money;
 
@@ -177,7 +178,9 @@ impl FraudRule for DailyLimitRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, utoipa::ToSchema,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FraudRuleType {
@@ -188,14 +191,18 @@ pub enum FraudRuleType {
 }
 
 /// One `fraud_rules` row (admin-editable, FR-24).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct FraudRuleConfig {
     pub rule_type: FraudRuleType,
     pub chain_order: i16,
     pub is_enabled: bool,
+    #[schema(value_type = Option<String>)]
     pub min_amount: Option<Money>,
+    #[schema(value_type = Option<String>)]
     pub max_amount: Option<Money>,
+    #[schema(value_type = Option<String>)]
     pub basic_daily_limit: Option<Money>,
+    #[schema(value_type = Option<String>)]
     pub verified_daily_limit: Option<Money>,
     pub max_count: Option<i16>,
     pub window_seconds: Option<i32>,
@@ -218,14 +225,10 @@ impl FraudRuleChain {
     /// Read `fraud_rules` now, so an admin's change applies to the next
     /// payment without a restart (FR-24).
     pub async fn load(db: &PgPool) -> AppResult<Self> {
-        let configs: Vec<FraudRuleConfig> = sqlx::query_as(
-            "SELECT rule_type, chain_order, is_enabled, min_amount, max_amount,
-                    basic_daily_limit, verified_daily_limit, max_count, window_seconds,
-                    block_minutes
-             FROM fraud_rules",
-        )
-        .fetch_all(db)
-        .await?;
+        let configs: Vec<FraudRuleConfig> =
+            sqlx::query_as(&format!("SELECT {FRAUD_RULE_COLUMNS} FROM fraud_rules"))
+                .fetch_all(db)
+                .await?;
         Self::from_configs(configs)
     }
 }
@@ -253,6 +256,134 @@ impl FraudRuleConfig {
             }),
         })
     }
+}
+
+const FRAUD_RULE_COLUMNS: &str = "rule_type, chain_order, is_enabled, min_amount, max_amount,
+     basic_daily_limit, verified_daily_limit, max_count, window_seconds, block_minutes";
+
+/// FR-24 admin edit of one fraud rule. Fields left out keep their current
+/// value; the chain order never changes here.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+pub struct FraudRuleUpdate {
+    pub is_enabled: Option<bool>,
+    #[schema(value_type = Option<String>)]
+    pub min_amount: Option<Money>,
+    #[schema(value_type = Option<String>)]
+    pub max_amount: Option<Money>,
+    #[schema(value_type = Option<String>)]
+    pub basic_daily_limit: Option<Money>,
+    #[schema(value_type = Option<String>)]
+    pub verified_daily_limit: Option<Money>,
+    pub max_count: Option<i16>,
+    pub window_seconds: Option<i32>,
+    pub block_minutes: Option<i32>,
+}
+
+impl FraudRuleConfig {
+    fn apply(mut self, changes: FraudRuleUpdate) -> Self {
+        self.is_enabled = changes.is_enabled.unwrap_or(self.is_enabled);
+        self.min_amount = changes.min_amount.or(self.min_amount);
+        self.max_amount = changes.max_amount.or(self.max_amount);
+        self.basic_daily_limit = changes.basic_daily_limit.or(self.basic_daily_limit);
+        self.verified_daily_limit = changes.verified_daily_limit.or(self.verified_daily_limit);
+        self.max_count = changes.max_count.or(self.max_count);
+        self.window_seconds = changes.window_seconds.or(self.window_seconds);
+        self.block_minutes = changes.block_minutes.or(self.block_minutes);
+        self
+    }
+
+    /// The rule must build (even if disabled, so enabling it later is safe)
+    /// and its numbers must make sense.
+    fn validate(&self) -> AppResult<()> {
+        let bad = |why: &str| Err(AppError::BadRequest(why.to_string()));
+        let amounts = [
+            self.min_amount,
+            self.max_amount,
+            self.basic_daily_limit,
+            self.verified_daily_limit,
+        ];
+        if amounts.iter().flatten().any(|a| *a < Money::ZERO) {
+            return bad("limits must not be negative");
+        }
+        if let (Some(min), Some(max)) = (self.min_amount, self.max_amount)
+            && min > max
+        {
+            return bad("min_amount must not be above max_amount");
+        }
+        let counts = [
+            self.max_count.map(i32::from),
+            self.window_seconds,
+            self.block_minutes,
+        ];
+        if counts.iter().flatten().any(|n| *n <= 0) {
+            return bad("max_count, window_seconds and block_minutes must be above 0");
+        }
+        let enabled = Self {
+            is_enabled: true,
+            ..self.clone()
+        };
+        FraudRuleChain::from_configs(vec![enabled])
+            .map(|_| ())
+            .map_err(|_| {
+                AppError::BadRequest(format!("{:?} rule is missing a limit", self.rule_type))
+            })
+    }
+}
+
+/// FR-24: change one fraud rule's limits or switch it on/off. The next
+/// `FraudRuleChain::load` sees it, so the next payment uses it. Audited in
+/// the same transaction.
+pub async fn update_fraud_rule(
+    db: &PgPool,
+    admin: Uuid,
+    rule_type: FraudRuleType,
+    changes: FraudRuleUpdate,
+) -> AppResult<FraudRuleConfig> {
+    let mut tx = db.begin().await?;
+    let current: FraudRuleConfig = sqlx::query_as(&format!(
+        "SELECT {FRAUD_RULE_COLUMNS} FROM fraud_rules WHERE rule_type = $1 FOR UPDATE"
+    ))
+    .bind(rule_type)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("{rule_type:?} fraud rule")))?;
+    let updated = current.apply(changes);
+    updated.validate()?;
+
+    let rule_id: Uuid = sqlx::query_scalar(
+        "UPDATE fraud_rules SET is_enabled = $2, min_amount = $3, max_amount = $4,
+                basic_daily_limit = $5, verified_daily_limit = $6, max_count = $7,
+                window_seconds = $8, block_minutes = $9, updated_at = now()
+         WHERE rule_type = $1 RETURNING id",
+    )
+    .bind(rule_type)
+    .bind(updated.is_enabled)
+    .bind(updated.min_amount)
+    .bind(updated.max_amount)
+    .bind(updated.basic_daily_limit)
+    .bind(updated.verified_daily_limit)
+    .bind(updated.max_count)
+    .bind(updated.window_seconds)
+    .bind(updated.block_minutes)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        AuditEntry {
+            actor_account_id: Some(admin),
+            actor_type: ActorType::User,
+            action: "FRAUD_RULE_UPDATED".into(),
+            entity_type: "FRAUD_RULE".into(),
+            entity_id: rule_id,
+            reason: format!(
+                "admin edited the {rule_type:?} rule (enabled: {})",
+                updated.is_enabled
+            ),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(updated)
 }
 
 #[cfg(test)]

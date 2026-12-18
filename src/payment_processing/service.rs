@@ -24,10 +24,13 @@ use crate::shared::error::{AppError, AppResult};
 use crate::shared::money::Money;
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct InquiryResponse {
+    #[schema(value_type = String)]
     pub bill_amount: Money,
+    #[schema(value_type = String)]
     pub service_fee: Money,
+    #[schema(value_type = String)]
     pub total_amount: Money,
     pub customer_name: Option<String>,
 }
