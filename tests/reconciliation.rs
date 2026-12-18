@@ -7,6 +7,8 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::*;
 use http_body_util::BodyExt;
+use paylink::accounts_wallet::AccountRole;
+use paylink::accounts_wallet::auth::{TEST_JWT_SECRET, issue_token};
 use paylink::app::{AppState, build_router};
 use paylink::payment_processing::PaymentStatus;
 use serde_json::{Value, json};
@@ -23,7 +25,14 @@ async fn call(
 ) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(uri);
     if let Some(id) = actor {
-        req = req.header("x-account-id", id.to_string());
+        // A login token for this account with its stored role.
+        let role: AccountRole = sqlx::query_scalar("SELECT role FROM accounts WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let token = issue_token(TEST_JWT_SECRET, id, role, chrono::Utc::now());
+        req = req.header("authorization", format!("Bearer {token}"));
     }
     let req = match body {
         Some(b) => req
@@ -114,6 +123,56 @@ async fn run_stores_a_report_and_get_lists_it(pool: PgPool) {
     assert_eq!(reports[0]["discrepancies"].as_array().unwrap().len(), 1);
 }
 
+// AGENTS rule 4: every support action writes an audit row, and FR-26 asks for
+// discrepancies to be logged in the audit log.
+#[sqlx::test]
+async fn running_reconciliation_is_audited_with_the_support_user(pool: PgPool) {
+    let support = insert_support(&pool, "01000000011").await;
+    let customer = insert_customer(&pool, "01000000012").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-R-1",
+        PaymentStatus::Completed,
+    )
+    .await;
+    insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-R-2",
+        PaymentStatus::Completed,
+    )
+    .await;
+
+    let (status, report) = call(
+        &pool,
+        Method::POST,
+        "/reconciliation/run",
+        Some(support),
+        Some(run_body(FILE)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+
+    let rows: Vec<(Option<Uuid>, String, String, Uuid, String)> = sqlx::query_as(
+        "SELECT actor_account_id, actor_type, action, entity_id, reason FROM audit_logs
+         WHERE entity_type = 'reconciliation_report'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let (actor, actor_type, action, entity, reason) = &rows[0];
+    assert_eq!(*actor, Some(support));
+    assert_eq!(actor_type, "USER");
+    assert_eq!(action, "RECONCILIATION_RUN");
+    assert_eq!(entity.to_string(), report["id"].as_str().unwrap());
+    assert!(reason.contains("1 discrepanc"), "{reason}");
+}
+
 #[sqlx::test]
 async fn bad_file_is_400_and_unknown_biller_is_404(pool: PgPool) {
     let support = insert_support(&pool, "01000000003").await;
@@ -166,6 +225,22 @@ async fn only_support_or_admin_may_use_reconciliation(pool: PgPool) {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// The old X-Account-Id stand-in could be forged to act as support.
+#[sqlx::test]
+async fn a_bare_account_id_header_is_not_a_login(pool: PgPool) {
+    let support = insert_support(&pool, "01000000009").await;
+    let res = build_router(AppState::from_pool(pool))
+        .oneshot(
+            Request::get("/reconciliation/reports")
+                .header("x-account-id", support.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
 #[sqlx::test]
 async fn resolving_a_missing_discrepancy_is_404(pool: PgPool) {
     let support = insert_support(&pool, "01000000005").await;
@@ -184,7 +259,6 @@ async fn resolving_a_missing_discrepancy_is_404(pool: PgPool) {
 // Needs Track 1's `audit::record` (still `todo!()`): resolving is a support
 // action, so it writes an audit row in the same transaction (AGENTS rule 4).
 #[sqlx::test]
-#[ignore = "un-ignore when Track 1's audit::record is merged"]
 async fn support_resolves_a_discrepancy_once_and_it_is_audited(pool: PgPool) {
     let support = insert_support(&pool, "01000000006").await;
     let customer = insert_customer(&pool, "01000000007").await;

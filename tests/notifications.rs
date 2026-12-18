@@ -7,6 +7,8 @@ use axum::http::{Request, StatusCode};
 use chrono::Duration;
 use common::*;
 use http_body_util::BodyExt;
+use paylink::accounts_wallet::AccountRole;
+use paylink::accounts_wallet::auth::{TEST_JWT_SECRET, issue_token};
 use paylink::app::{AppState, build_router};
 use paylink::notifications::{Channel, NotificationStatus, NotificationSubscriber, RETRY_AFTER};
 use paylink::payment_processing::PaymentStatus;
@@ -145,10 +147,20 @@ async fn failed_notification_is_retried_when_due_and_sent(pool: PgPool) {
 
 // ---------------------------------------------------------------- GET /notifications
 
-async fn get(app: axum::Router, account: Option<&str>) -> (StatusCode, Value) {
+/// A login token for `account`, as Track 1's `/auth/login` would issue.
+fn token(account: uuid::Uuid) -> String {
+    issue_token(
+        TEST_JWT_SECRET,
+        account,
+        AccountRole::Customer,
+        chrono::Utc::now(),
+    )
+}
+
+async fn get(app: axum::Router, token: Option<&str>) -> (StatusCode, Value) {
     let mut req = Request::get("/notifications");
-    if let Some(id) = account {
-        req = req.header("x-account-id", id);
+    if let Some(token) = token {
+        req = req.header("authorization", format!("Bearer {token}"));
     }
     let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
     let status = res.status();
@@ -176,11 +188,7 @@ async fn get_notifications_lists_only_the_customers_own(pool: PgPool) {
         .await
         .unwrap();
 
-    let (status, body) = get(
-        build_router(AppState::from_pool(pool)),
-        Some(&alice.to_string()),
-    )
-    .await;
+    let (status, body) = get(build_router(AppState::from_pool(pool)), Some(&token(alice))).await;
     assert_eq!(status, StatusCode::OK);
     let list = body.as_array().unwrap();
     assert_eq!(list.len(), 2);
@@ -196,9 +204,25 @@ async fn get_notifications_without_a_customer_is_401(pool: PgPool) {
     let app = build_router(AppState::from_pool(pool));
     assert_eq!(get(app.clone(), None).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        get(app, Some("not-a-uuid")).await.0,
+        get(app, Some("not-a-token")).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+// The old X-Account-Id stand-in let anyone read anyone's notifications.
+#[sqlx::test]
+async fn a_bare_account_id_header_is_not_a_login(pool: PgPool) {
+    let alice = insert_customer(&pool, "01044444444").await;
+    let res = build_router(AppState::from_pool(pool))
+        .oneshot(
+            Request::get("/notifications")
+                .header("x-account-id", alice.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
 // A repeated PaymentEvent (RabbitMQ redelivery) must not notify twice.

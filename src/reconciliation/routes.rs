@@ -2,7 +2,6 @@
 //! Add routes with `.route("/path", get(handler))` on the Router below.
 
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -10,9 +9,10 @@ use uuid::Uuid;
 
 use super::{Discrepancy, Report, RunRequest};
 use crate::accounts_wallet::AccountRole;
+use crate::accounts_wallet::auth::AuthUser;
 use crate::app::AppState;
 use crate::shared::clock::SystemClock;
-use crate::shared::error::{AppError, AppResult};
+use crate::shared::error::AppResult;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -21,24 +21,10 @@ pub fn router() -> Router<AppState> {
         .route("/reconciliation/discrepancies/{id}/resolve", patch(resolve))
 }
 
-/// shortcut: the caller is named by the `X-Account-Id` header because login
-/// (Track 1) isn't merged yet; the role is checked in the database, but the
-/// header itself can be forged. Swap for Track 1's extractor before `final`.
-async fn support_actor(state: &AppState, headers: &HeaderMap) -> AppResult<Uuid> {
-    let id: Uuid = headers
-        .get("x-account-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok())
-        .ok_or(AppError::Unauthorized)?;
-    let role: Option<AccountRole> = sqlx::query_scalar("SELECT role FROM accounts WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?;
-    match role {
-        Some(AccountRole::Support | AccountRole::Admin) => Ok(id),
-        Some(_) => Err(AppError::Forbidden),
-        None => Err(AppError::Unauthorized),
-    }
+/// Only support staff and admins reconcile (FR-26).
+fn support_actor(user: &AuthUser) -> AppResult<Uuid> {
+    user.require_role(&[AccountRole::Support, AccountRole::Admin])?;
+    Ok(user.account_id)
 }
 
 /// Reconcile one biller's settlement file for one day (FR-26).
@@ -55,11 +41,13 @@ async fn support_actor(state: &AppState, headers: &HeaderMap) -> AppResult<Uuid>
 )]
 pub(crate) async fn run(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: AuthUser,
     Json(request): Json<RunRequest>,
 ) -> AppResult<Json<Report>> {
-    support_actor(&state, &headers).await?;
-    Ok(Json(super::run(&state.db, &SystemClock, request).await?))
+    let actor = support_actor(&user)?;
+    Ok(Json(
+        super::run_by(&state.db, &SystemClock, actor, request).await?,
+    ))
 }
 
 /// Latest reconciliation reports, newest first.
@@ -71,9 +59,9 @@ pub(crate) async fn run(
 )]
 pub(crate) async fn reports(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<Report>>> {
-    support_actor(&state, &headers).await?;
+    support_actor(&user)?;
     Ok(Json(super::list_reports(&state.db).await?))
 }
 
@@ -98,10 +86,10 @@ pub(crate) struct ResolveRequest {
 pub(crate) async fn resolve(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    headers: HeaderMap,
+    user: AuthUser,
     Json(body): Json<ResolveRequest>,
 ) -> AppResult<Json<Discrepancy>> {
-    let actor = support_actor(&state, &headers).await?;
+    let actor = support_actor(&user)?;
     Ok(Json(
         super::resolve(&state.db, &SystemClock, id, actor, &body.reason).await?,
     ))
