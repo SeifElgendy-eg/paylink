@@ -197,6 +197,11 @@ pub fn parse_quote(http_status: u16, body: &Value) -> Result<BillQuote, BillerEr
             bill_amount: from_piasters(piasters),
             customer_name: text(body, "customerName"),
         }),
+        (422, _) => Err(BillerError::BadResponse(format!(
+            "{} {}",
+            text(body, "errorCode").unwrap_or_default(),
+            text(body, "errorMessage").unwrap_or_default()
+        ))),
         _ => Err(unexpected(http_status, body)),
     }
 }
