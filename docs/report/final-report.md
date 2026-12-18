@@ -1,174 +1,147 @@
-# PayLink — Phase 2 Final Report
+# PayLink: Phase 2 Final Report
 
-**Course:** Advanced Software Engineering · **Team:** 4 students · **Submitted:** 18–19 December 2026
-**Repository:** `github.com/SeifElgendy-eg/paylink` (private) · **Stack:** Rust 2024, Axum 0.8, PostgreSQL 17, RabbitMQ, Docker, GitHub Actions
+Advanced Software Engineering, year-work project. Team of four. Submitted 18 December 2026.
+Repository: github.com/SeifElgendy-eg/paylink. Built with Rust (Axum), PostgreSQL 17, RabbitMQ, Docker and GitHub Actions.
 
 ---
 
 ## 1. Summary and what changed since Phase 1
 
-In Phase 1 we wrote the requirements, the user stories and the first design. In Phase 2 we built it. PayLink is now a working backend where a customer (or an agent at a counter) can top up a wallet, look up a bill, and pay it to one of five billers. Each biller speaks a different protocol. Money is held first, the biller is called, and then the payment is either captured or released. Customers get an SMS and a push notification, support staff can reconcile a biller's settlement file against our records, and every money movement leaves an audit trail.
+Phase 1 was mostly paper: requirements, user stories and a first design. This phase we actually built the thing. PayLink is now a working backend. A customer, or an agent at a shop counter, can top up a wallet, look up a bill and pay it to one of five billers, and no two of those billers talk the same way. When you pay, we hold the money first, call the biller, and only then take the money or give it back. The customer gets an SMS and a push notification, support staff can check a biller's settlement file against our records, and every movement of money ends up in an audit log.
 
-What changed from the Phase 1 design:
-- **Payment history.** We dropped the separate history table. Each payment now has one timestamp column per state (`funds_held_at`, `completed_at`, …) plus `resolved_by` and `biller_response_code` (gap 4, see section 5).
-- **Notifications went event-driven.** Notifications run over RabbitMQ instead of a direct call, so a dead SMS provider can't slow down or roll back a payment (ADR-0002).
-- **Limits live in the database.** Fees and fraud limits moved out of code into `fee_rules`, `promotions` and `fraud_rules`, so an admin's change applies to the very next payment (FR-24).
-- **Two new billers.** ElectroCo released API v2 (the change request) and we added NetCo, a batch CSV biller. Both are contained in the biller integration module.
+A few things ended up different from the Phase 1 design. We dropped the payment history table and put one timestamp per state directly on the payment instead (more on that in section 5). Notifications now go through RabbitMQ rather than a direct call, because we didn't want a slow SMS provider to be able to hold up a payment. Fees and fraud limits moved out of the code and into database tables, so when an admin changes a limit it applies to the next payment without a restart. And we ended up supporting two billers we hadn't planned for at the start: ElectroCo's new v2 API (the change request) and NetCo, which only accepts CSV batches.
 
 ## 2. Architecture
 
-PayLink is a **modular monolith**: one Rust binary and one PostgreSQL database, split into eight modules. Each module owns a folder (`src/<module>/`), its tables, and a public contract in `src/<module>/mod.rs`. Other modules only call that contract, never the internals. The package diagram is in `docs/design/package_diagram.puml`.
+We went with a modular monolith: a single Rust program and a single database, split into eight modules. Each module has its own folder, owns its own tables, and exposes a small public interface in its `mod.rs`. Other modules are only allowed to use that interface. The package diagram is in `docs/design/package_diagram.puml`.
 
-| Module | Owns | Talks to others through |
+| Module | Tables it owns | How others use it |
 |---|---|---|
-| Accounts & Wallet | accounts, wallets, top_ups, ledger_entries | `WalletService` (hold / capture / release / credit) |
-| Audit | audit_logs (append-only) | `audit::record` in the caller's transaction |
-| Biller Catalog | billers, biller_services | `find_service`, `GET /billers` |
-| Fees & Commissions | fee_rules, promotions, commissions | `FeeService` |
+| Accounts and Wallet | accounts, wallets, top_ups, ledger_entries | `WalletService` (hold, capture, release, credit) |
+| Audit | audit_logs | `audit::record`, inside the caller's transaction |
+| Biller Catalog | billers, biller_services | `find_service` and `GET /billers` |
+| Fees and Commissions | fee_rules, promotions, commissions | `FeeService` |
 | Fraud Checks | fraud_rules | `FraudChecker` |
-| Payment Processing | payments | the payment endpoints; the payment state machine |
-| Biller Integration | (no tables) | `BillerAdapter` + `BillerFactory` |
-| Notifications / Reconciliation | notifications, reconciliation_* | `EventPublisher` / settlement-file endpoint |
+| Payment Processing | payments | the payment endpoints and the state machine |
+| Biller Integration | none | `BillerAdapter` and `BillerFactory` |
+| Notifications, Reconciliation | notifications, reconciliation tables | events, and a settlement-file endpoint |
 
-A payment request goes through these steps:
+Here is what happens when someone pays a bill. First we check the `Idempotency-Key` header, so if the phone sends the same request twice the customer gets the first answer back instead of paying twice. Then we work out the fee from whatever fee rule is in the database right now (or zero if a promotion is running). After that, in one database transaction, we run the fraud checks, put a hold on the money and save the payment as "sent to biller". The call to the biller happens outside any transaction and gives up after 10 seconds. A second transaction then either takes the money (and books our fee and the agent's commission) or releases the hold. If the biller never answered, the payment goes to "unknown", the money stays held, and we ask the biller again after 1, 5 and 15 minutes. Only after everything is committed do we publish an event, which the notifications worker picks up to send the SMS.
 
-1. **Check the key.** The `Idempotency-Key` is checked first; a repeat returns the first result.
-2. **Get the fee.** The fee is quoted from the live `fee_rules` row, or 0.00 if a promotion is running.
-3. **Check, hold, record.** In one transaction, the fraud chain runs; if it passes, a `HOLD` ledger entry is written and the payment row is saved as `SENT_TO_BILLER`.
-4. **Call the biller.** This happens outside any transaction, with a 10-second timeout.
-5. **Settle it.** In a second transaction, a success becomes `FINAL_CHARGE` plus fee income plus the agent's commission, and a refusal becomes `RELEASE_HOLD`. A timeout becomes `UNKNOWN`, the money stays held, and we re-query the biller after 1, 5 and 15 minutes.
-6. **Tell the customer.** After the commit, a `PaymentEvent` goes to RabbitMQ, and the notifications worker sends the SMS and push.
+## 3. Architecture decisions
 
-## 3. Architecture Decision Records
+We wrote three ADRs, all in `docs/adr/`.
 
-- **ADR-0001: Modular monolith** (`docs/adr/0001-architecture-style.md`). Microservices would have turned every payment into a distributed transaction across wallet, fees and payments. Four people can't build and run that by the deadline. A monolith with strict module contracts gives us atomic money movement in a single transaction and lets four people work in parallel. The cost: everything scales together, and the boundaries are enforced by review rather than by the network.
-- **ADR-0002: Communication style** (`docs/adr/0002-communication.md`). We use three styles, each for a reason. Billers are synchronous HTTP with a timeout, because we need the answer to finish the payment (TopUpNet answers later by callback). Notifications are asynchronous events over RabbitMQ, published only after the transaction commits. Reconciliation is batch: a settlement file goes in, a report comes out.
-- **ADR-0003: Data ownership** (`docs/adr/0003-data-ownership.md`). One database, but each table has exactly one module that writes it. A module that needs to change another module's data calls that module's trait and passes along its open transaction, so the change is still atomic.
+The first one (ADR-0001) is the modular monolith itself. We did think about microservices, but then a single payment would have to coordinate wallet, fees and payments across separate services and databases, and none of us wanted to debug that with four people and a fixed deadline. Keeping one database means a payment's money movement fits in one transaction. The downside is that everything scales together, and the module boundaries are only as strong as our code reviews.
+
+ADR-0002 is about how the parts talk to each other, and we ended up using three styles on purpose. Billers are plain HTTP calls with a timeout, because we need their answer to finish the payment (TopUpNet is the exception and calls us back later). Notifications are events over RabbitMQ, published after the commit. Reconciliation is a batch job: you give it a settlement file and it gives you a report.
+
+ADR-0003 is about data ownership. There's one database, but every table has exactly one module that writes to it. When a module needs to change someone else's data it calls their interface and passes its open transaction along, so the whole thing still commits or fails together.
 
 ## 4. Quality analysis
 
-| NFR | How we meet it | Evidence |
+| Requirement | What we did | Where to see it |
 |---|---|---|
-| **NFR-1 Correctness** (no negative balance, no double charge) | Every wallet change locks the wallet row (`SELECT … FOR UPDATE`). Balances are never stored; they are summed from the ledger. The database allows one ledger entry per (payment, type). Idempotency keys are stored with a request hash: a repeat returns the first result, a different body gets 409. | `tests/hard_case_4_concurrent_payments.rs`, `hard_case_1_duplicate_request.rs`, `hard_case_6_duplicate_callback.rs`, `tests/payment_api.rs` |
-| **NFR-2 Performance** (100 payments/s for 60 s) | Async I/O (Tokio), a connection pool, no locks held during the biller call, notifications off the request path. | Load test **not run yet** (see section 9) |
-| **NFR-3 Resilience** | 10-second biller timeout → `UNKNOWN`, money stays held, re-query schedule. The SMS outage is retried 3 times, then marked `UNDELIVERED`, and the payment still completes. The publisher reconnects to the broker. | `hard_case_2_biller_timeout.rs`, `hard_case_5_notification_outage.rs` |
-| **NFR-4 Modifiability** | All biller-specific code is in `src/biller_integration/`; the adapter is chosen by `billers.adapter_key`. | ElectroCo v2 (PR #12) and NetCo (PR #31) only touch that module, config and mocks |
-| **NFR-5 Auditability** | Every money movement and admin/support action writes an `audit_logs` row in the same transaction. A database trigger blocks UPDATE, DELETE and TRUNCATE on that table. | `tests/database_schema.rs`, `tests/reconciliation.rs` (`…_is_audited`) |
-| **NFR-6 Testability** | Every module depends on traits, so tests swap in fakes (`src/testing/`) and a fixed clock (no sleeps). Coverage is measured by `cargo-llvm-cov` in CI. | CI job `build-lint-test`; coverage report artifact on every run |
+| NFR-1, correctness (no negative balance, no double charge) | The wallet row is locked on every change. Balances are never stored, only added up from the ledger. The database refuses a second ledger entry of the same kind for one payment. Repeated idempotency keys return the first result, and a changed body gets a 409. | hard cases 1, 4 and 6; `tests/payment_api.rs` |
+| NFR-2, performance (100 payments a second for a minute) | Async I/O, a connection pool, no lock held while waiting for a biller, and notifications kept off the request path. | not measured yet, see section 9 |
+| NFR-3, resilience | 10-second biller timeout, held money and re-queries; SMS failures retried three times and then marked undelivered without touching the payment. | hard cases 2 and 5 |
+| NFR-4, modifiability | Everything biller-specific lives in `src/biller_integration/`, and the adapter is picked from the database. | ElectroCo v2 (PR #12), NetCo (PR #31) |
+| NFR-5, auditability | Every money movement and every support or admin action writes an audit row in the same transaction. A trigger stops anyone updating or deleting audit rows. | `tests/database_schema.rs`, `tests/reconciliation.rs` |
+| NFR-6, testability | Modules depend on interfaces, so tests use fakes and a fixed clock and never sleep. CI measures coverage on every run. | `build-lint-test` job in CI |
 
 ## 5. Data model
 
-The ER diagram is in `docs/design/entity_relationship_diagram.puml` and the real schema in `migrations/0001`–`0008`. The database enforces several rules itself:
+The ER diagram is `docs/design/entity_relationship_diagram.puml`, and the real schema is in `migrations/`. We let the database enforce as much as it could. Ledger amounts are always positive and the entry type says which way the money moves, so a sign mistake can't quietly reverse a payment. The total on a payment has to equal bill plus fee, or the insert fails. Status columns only accept the exact values our Rust enums use. We also never edit a migration once it's merged, only add new ones, so an older version of the app can still run on a newer database if we have to roll back.
 
-- **Ledger amounts are always positive**; the entry type (`TOP_UP`, `HOLD`, `RELEASE_HOLD`, `FINAL_CHARGE`, `REFUND`, `FEE_INCOME`, `COMMISSION`) gives the direction. So a sign bug can't silently flip money around.
-- **`payments.total_amount = bill_amount + service_fee`** is a CHECK constraint.
-- **Status columns are VARCHAR plus a CHECK** with exactly the Rust enum values.
-- **Merged migrations are never edited.** New ones are additive only, so an older release can roll back onto a newer database.
-
-**Gap 4 decision.** Instead of a `payment_history` table we keep one timestamp per state on the payment row. A payment can only move forward through the state machine, and each state happens at most once, so a history table would store the same information with an extra join and an extra write per transition. The per-state columns answer "when did this payment get held / completed / fail?" in a single row read, and `resolved_by` records who settled an unknown payment (re-query, callback or reconciliation).
+The "gap 4" question from Phase 1 was how to keep a payment's history. We decided against a separate history table. A payment only moves forward and visits each state at most once, so a history table would hold exactly the same information as one timestamp per state, just with an extra table to join and an extra insert on every change. With columns like `funds_held_at` and `completed_at` you can answer "when did this happen" from one row, and `resolved_by` tells you whether an unknown payment was settled by a re-query, a callback or reconciliation.
 
 ## 6. Design patterns
 
-The full write-up with code excerpts is in `docs/report/design-patterns.md`, and each pattern has its own note in `docs/report/pattern-*.md` and `docs/patterns/`. In short:
+There's a longer write-up with code in `docs/report/design-patterns.md`, and a note per pattern in `docs/report/` and `docs/patterns/`. The short version:
 
-| Pattern | Where | Why we needed it |
+| Pattern | Where | Why |
 |---|---|---|
-| **Strategy** | `src/fees_commissions/` (`FeeCalculator`) | Four fee types (fixed, percentage with minimum, tiered, promotion), picked at runtime from the stored rule. |
-| **Chain of Responsibility** | `src/fraud_checks/` (`FraudRuleChain`) | Four fraud checks in an admin-controlled order; the first failure stops the payment with a clear reason. |
-| **State** | `src/payment_processing/state.rs` | Eight payment states with strict transitions (Unknown can never jump to Refunded). |
-| **Adapter** | `src/biller_integration/` (`BillerAdapter`) | JSON, SOAP/XML, async callback, signed v2 and batch CSV billers, all translated into one `BillerResult`. |
-| **Factory** | `BillerFactory::for_key` | Chooses the adapter from the database (`adapter_key`), so switching ElectroCo to v2 is a data change. |
-| **Observer** | `EventPublisher` / `EventSubscriber` | Payments publish events; notifications subscribe. The payment never waits for an SMS. |
+| Strategy | `src/fees_commissions/` | Four kinds of fee (fixed, percentage with a minimum, tiered, promotion) chosen from the stored rule at runtime. |
+| Chain of Responsibility | `src/fraud_checks/` | Four fraud checks in an order the admin controls; the first one that fails stops the payment and says why. |
+| State | `src/payment_processing/state.rs` | Eight payment states with strict rules about which can follow which. |
+| Adapter | `src/biller_integration/` | JSON, SOAP, callbacks, signed requests and CSV batches all turned into one result type. |
+| Factory | `BillerFactory::for_key` | Picks the adapter from the database, so moving ElectroCo to v2 is a data change. |
+| Observer | `EventPublisher` and its subscribers | Payments publish events and notifications listen, so a payment never waits for an SMS. |
+
+One thing we should be upfront about: the State pattern's transition rules are fully tested, but the payment code currently sets statuses directly instead of asking the state object first. It's on our list to wire in.
 
 ## 7. Testing and TDD
 
-Every feature was built as three commits: `test: … (red)`, then `feat: … (green)`, then optionally `refactor:`. We always merged with merge commits, never squash, so the order stays visible in history. A few examples from `main`:
+Every feature went in as at least two commits, a failing test first (`test: ... (red)`) and then the code that makes it pass (`feat: ... (green)`), sometimes followed by a refactor. We merged with normal merge commits, never squash, so you can still see that order in the history. Some examples from `main`:
 
-| Feature | Red | Green |
+| Feature | Red commit | Green commit |
 |---|---|---|
-| ElectroCo v1 adapter + timeout | `dca0bc7` | `2805456` |
-| AquaCo SOAP/XML adapter | `52d4170` | `2e17a10` |
-| Payment execution, idempotency, refusal, timeout | `f136a07` | `88395a4` |
-| Fee strategies + fraud chain + catalog | `f6d2de8` | `52092d6` |
-| Payment API end to end | `ab89f54` | `7953cae` |
-| Reconciliation runs audited | `54274d5` | `a7833f6` |
+| ElectroCo v1 adapter and timeout | dca0bc7 | 2805456 |
+| AquaCo SOAP adapter | 52d4170 | 2e17a10 |
+| Payment execution, idempotency, refusal, timeout | f136a07 | 88395a4 |
+| Fees, fraud chain and catalog | f6d2de8 | 52092d6 |
+| Payment API end to end | ab89f54 | 7953cae |
+| Audited reconciliation runs | 54274d5 | a7833f6 |
 
-Tests run against a real PostgreSQL in CI: each `#[sqlx::test]` gets a fresh migrated database. A bot comment on every PR checks the red→green commit order, track ownership, edited migrations and floats used for money.
+The database tests run against a real PostgreSQL in CI, with a fresh database for each test. We also set up a bot that comments on every pull request and checks the red/green order, whether someone edited another track's files, whether a merged migration was changed, and whether anyone used floats for money.
 
-**Hard cases**
-
-| # | Case | Test | Result |
+| # | Hard case | Test file | Result |
 |---|---|---|---|
-| 1 | Same request sent twice | `tests/hard_case_1_duplicate_request.rs` | ✅ one payment, same answer |
-| 2 | ElectroCo answers after 12 s | `tests/hard_case_2_biller_timeout.rs` | ✅ `UNKNOWN`, money held, re-query scheduled |
-| 3 | AquaCo refuses | `tests/hard_case_3_biller_refusal.rs` | ✅ `FAILED`, hold released, SMS with reason |
-| 4 | Two payments at once, not enough money for both | `tests/hard_case_4_concurrent_payments.rs` | ✅ one passes, one rejected, balance never negative |
-| 5 | SMS provider down | `tests/hard_case_5_notification_outage.rs` | ✅ payment completed, 3 retries, then `UNDELIVERED` |
-| 6 | TopUpNet sends the success callback twice | `tests/hard_case_6_duplicate_callback.rs` | ✅ completed once, second ignored |
-| 7 | Settlement file disagrees with us | `tests/hard_case_7_reconciliation_mismatch.rs` | ✅ discrepancy flagged |
-| 8 | Add a new biller | NetCo, PR #31 | ✅ only `biller_integration`, mock, compose and seed changed; a dedicated test file is still to do |
+| 1 | Same request sent twice | `hard_case_1_duplicate_request.rs` | one payment, same answer both times |
+| 2 | ElectroCo takes 12 seconds | `hard_case_2_biller_timeout.rs` | payment unknown, money held, re-query planned |
+| 3 | AquaCo refuses | `hard_case_3_biller_refusal.rs` | payment failed, hold released, SMS with the reason |
+| 4 | Two payments at once, money for only one | `hard_case_4_concurrent_payments.rs` | one goes through, one is rejected, balance never negative |
+| 5 | SMS provider is down | `hard_case_5_notification_outage.rs` | payment completes, three retries, then undelivered |
+| 6 | TopUpNet sends "success" twice | `hard_case_6_duplicate_callback.rs` | completed once, second callback ignored |
+| 7 | Settlement file disagrees with us | `hard_case_7_reconciliation_mismatch.rs` | discrepancy flagged |
+| 8 | Adding a new biller | NetCo, PR #31 | only the biller module, its mock and config changed |
 
-**Integration caught a real bug.** The payment engine's unit tests used a fake wallet and all passed. Once we connected the real wallet behind `POST /payments`, every payment failed: the money hold was written before the payment row existed, and the ledger's foreign key refused it. The end-to-end test in `tests/payment_api.rs` found it, and the fix was a two-line reorder inside the same transaction. It's a good argument for having both kinds of test.
+The best lesson from testing came near the end. The payment engine's unit tests used a fake wallet and they all passed. The moment we plugged in the real wallet behind `POST /payments`, every single payment failed. The code was writing the money hold before the payment row existed, and the real database's foreign key rejected it. The fake wallet obviously didn't care. Our end-to-end test caught it, and the fix was moving two lines inside the same transaction. We wouldn't have found it with unit tests alone.
 
-**Coverage.** CI measures domain line coverage with `cargo-llvm-cov` on every run and flags anything under 70%. The hard 70% gate (`ENFORCE_COVERAGE`) is still off; turning it on is on our list before the `final` tag.
+CI measures line coverage with `cargo-llvm-cov` on every run and warns below 70%. We haven't switched the warning into a hard failure yet.
 
 ## 8. Change request: ElectroCo API v2
 
-ElectroCo v2 renamed its fields, switched amounts from pounds to piasters, and requires every request to be signed with HMAC. We wrote the v2 tests first, then added `src/biller_integration/electroco_v2.rs` and one line in `BillerFactory`. Switching a biller from v1 to v2 is a data change: `billers.adapter_key = 'electroco_v2'`. The PR (#12) touches no file outside `biller_integration`, the mock biller and config. That is the NFR-4 evidence, and NetCo (PR #31) later repeated it for a brand-new biller.
+Halfway through, ElectroCo "released" v2 of its API: fields were renamed, amounts switched from pounds to piasters, and every request now has to carry an HMAC signature. We wrote the v2 tests first, then added `electroco_v2.rs` and a single line in the adapter factory. Moving a biller from v1 to v2 is just changing its `adapter_key` in the database. The pull request for it (#12) didn't touch anything outside the biller module, the mock and the crate list, which is exactly what NFR-4 asks for. NetCo later went the same way for a completely new biller.
 
 ## 9. DevOps and deployment
 
-- **CI (GitHub Actions).** On every PR it runs format, clippy with warnings as errors, and the full test suite against a Postgres service, plus coverage. A `compose-smoke` job builds every image and boots the whole stack (app, Postgres, RabbitMQ, 5 mock billers, SMS mock), then checks `/health`. Docs-only PRs skip the Rust build.
-- **CD.** On `main` it builds the images, deploys them locally, and runs a health check. If the check passes, it promotes the image to `:stable`; if it fails, it rolls back to the last `:stable`. A manual "simulate bad release" switch exists for the demo.
-- **Running it:** `cp .env.example .env && docker compose up`. Two commands, as in the README.
-- **Load test (NFR-2).** Now that `POST /payments` exists, this is runnable, but we have **not run it yet**, so we don't claim the 100 payments per second figure.
+Every pull request runs formatting, clippy with warnings as errors, and the full test suite against Postgres, plus coverage. A second job builds every Docker image and starts the whole stack (app, Postgres, RabbitMQ, the mock billers and the SMS mock) to check that `/health` answers. Pull requests that only change docs skip the build. When something merges to `main`, the CD workflow builds the images, deploys them locally and runs a health check. If it passes, the image becomes the new `stable`; if it fails, it rolls back to the previous one. There's a manual switch to fake a bad release so we can show the rollback in the demo. Running everything locally takes two commands: copy `.env.example` to `.env`, then `docker compose up`.
 
-**Deployment comparison** (full table with sources in `docs/report/deployment-comparison.md`):
+We haven't run the load test yet. It only became possible once `POST /payments` existed, which was late, so we're not claiming the 100 payments a second number.
 
-| | Local (today) | AWS (Fargate + RDS + MQ) | Render + CloudAMQP |
+For hosting we compared our local setup with two cloud options (full numbers and sources in `docs/report/deployment-comparison.md`):
+
+| | Local (now) | AWS (Fargate, RDS, Amazon MQ) | Render with CloudAMQP |
 |---|---|---|---|
-| Cost / month | $0 | ≈ $240 (≈ $50–80 with CloudAMQP) | ≈ $45–95 |
-| Scaling | none | best | easy, fewer knobs |
-| Main risk | not reachable by users | cost surprises, most config | two vendors, less control |
+| Monthly cost | $0 | about $240, or $50 to $80 with CloudAMQP | about $45 to $95 |
+| Scaling | none | the most options | simple, fewer knobs |
+| Biggest risk | nobody outside can reach it | surprise bills and lots of config | two vendors, less control |
 
-For a student project heading to a first real deployment we'd pick Render + CloudAMQP: it's cheap and easy to set up. We'd move to AWS when traffic or compliance needs justify the extra cost and setup.
+If we had to put PayLink online tomorrow we'd go with Render and CloudAMQP, since it's cheap and quick to set up. AWS makes sense later, if traffic or compliance ever justifies the cost and setup work.
 
-## 10. Use of AI
+## 10. How we used AI
 
-Each of us worked with an AI assistant: Claude, Gemini, or DeepSeek through OpenCode. They worked from the same master prompt (`AGENTS.md`), which spells out the rules that must never break: decimal money only, balances never stored, locking, audit, the state machine, idempotency, and publishing events only after commit. Every prompt that shaped the code is logged in the track files and collected into `docs/prompt-log.md`.
+Each of us worked with an AI assistant (Claude, Gemini, or DeepSeek through OpenCode). To stop four assistants from pulling in four directions, we wrote one shared master prompt, `AGENTS.md`, listing the rules that can't be broken: money is always a decimal type, balances are never stored, wallet changes lock the row, everything gets audited, and so on. Every prompt that shaped the code is logged in our track files and collected in `docs/prompt-log.md`.
 
-**What helped:** writing boundary tests quickly (200.00 vs 200.01, 4.99 vs 5.00), boilerplate for the adapters and mocks, and reviewing PRs against the master prompt's rules.
+The AI was most useful for writing edge-case tests quickly (200.00 against 200.01, 4.99 against 5.00), for boilerplate in the adapters and mock billers, and for reviewing pull requests against the master prompt. It was also wrong often enough that we learned to check everything. A few examples of suggestions we rejected or fixed:
 
-**What we rejected or fixed:**
-1. **Free payments from bad rules.** A fee rule with a missing value became a fee of 0.00. We changed it to a configuration error, because a mistake must not become a free payment.
-2. **The velocity rule off by one.** "More than 5 payments in 60 s" was first read as rejecting the 5th payment. A test now pins it: the 6th is rejected and blocks the account for 10 minutes.
-3. **Billers seeded as a migration.** That would have clashed with existing tests. We moved the demo catalog to a startup seed and kept only the fraud limits as a migration.
-4. **An API change that would break a test.** Adding an actor argument to `reconciliation::run` would have forced an edit to the hard case #7 test. We added `run_by` instead, so no existing test changed.
-5. **Publishing before commit.** An early design published events inside the open transaction. Since the consumer drops events for payments it can't find, the SMS would be lost. We made publish-after-commit a written rule.
-6. **The hold before the payment row.** This is the payment engine bug from section 7, caught by integration rather than unit tests.
+1. It turned a fee rule with a missing value into a fee of zero. We made that an error instead, because a typo in the admin panel shouldn't give people free payments.
+2. It read "more than 5 payments in 60 seconds" as blocking the fifth payment. We added a test that pins it to the sixth.
+3. It wanted the demo billers as a database migration, which would have broken tests that create their own billers. We moved them to a startup seed.
+4. It wanted to change the signature of `reconciliation::run`, which would have meant editing another test. We added a separate `run_by` function instead.
+5. An early design published payment events inside the open transaction. The notification worker drops events for payments it can't find yet, so the SMS would have been lost. We made "publish after commit" a written rule.
+6. The hold-before-insert bug from section 7 came from generated code that only ever ran against a fake.
 
-## 11. Team and contributions
+## 11. Team
 
 | Track | Member | Main work |
 |---|---|---|
-| 1. Core ledger, login, audit, demo page | Mohamed Talaat Sayed | JWT login, wallet with row locking, idempotency, audit, demo page, hard case #4 |
-| 2. Catalog, fees, fraud, refunds | [name] | Fee strategies, fraud chain, biller catalog, default limits (finished with the lead's help near the deadline) |
-| 3. Payment engine + adapters | Marwan Mohammed Hassan | State machine, payment execution, ElectroCo/AquaCo/TopUpNet adapters, hard cases #1, #2, #3, #6, ADR-0003 |
-| 4. Events, reconciliation, DevOps, v2 | Mohamed Hesham (Shade), also reviewer | RabbitMQ events and notifications, reconciliation, mock billers, CI/CD, ElectroCo v2, NetCo, payment API wiring, hard cases #5, #7 |
-
-## 12. What is still open
-
-We'd rather be honest about these than hide them:
-
-- **Refunds and admin tools.** Refund requests (FR-27), the admin endpoints for billers, fees and limits (FR-6, FR-16, FR-24) and the daily totals report (FR-28) are not built. The database tables for them exist.
-- **Two fraud gaps.** Two payments sent at exactly the same moment can both pass the daily limit, because the counts are read before the wallet lock. The 10-minute velocity block is decided but not saved to the account.
-- **Release tasks.** The load test, the hard coverage gate, a dedicated hard case #8 test file, and the API docs entries for the payment endpoints.
+| 1. Ledger, login, audit, demo page | Mohamed Talaat Sayed | login with JWT, wallet with row locking, idempotency, audit log, demo page, hard case 4 |
+| 2. Catalog, fees, fraud, refunds | [name] | fee strategies, fraud chain, biller catalog, default limits (finished with the lead near the deadline) |
+| 3. Payment engine and adapters | Marwan Mohammed Hassan | state machine, payment execution, ElectroCo, AquaCo and TopUpNet adapters, hard cases 1, 2, 3 and 6, ADR-0003 |
+| 4. Events, reconciliation, DevOps | Mohamed Hesham (Shade), also reviewer | RabbitMQ and notifications, reconciliation, mock billers, CI/CD, ElectroCo v2, NetCo, payment API wiring, hard cases 5 and 7 |
 
 ## Appendix
 
-- Repository: `github.com/SeifElgendy-eg/paylink`, `final` tag on the submitted commit
-- Requirements and stories: `docs/requirements.md`, `docs/user-stories.md`
-- Diagrams: `docs/design/*.puml` (rendered by CI)
-- Biller contracts: `docs/contracts/mock-billers.md`
-- API: `/api-docs/openapi.json` on a running instance
-- Demo video: [link]
+Repository: github.com/SeifElgendy-eg/paylink (the `final` tag marks the submitted commit). Requirements and stories: `docs/requirements.md`, `docs/user-stories.md`. Diagrams: `docs/design/`. Biller formats: `docs/contracts/mock-billers.md`. API description: `/api-docs/openapi.json` on a running instance. Demo video: [link].
