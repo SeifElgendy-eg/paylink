@@ -3,6 +3,7 @@
 //! `BillerAdapter`, `EventPublisher`, `Clock`) so every flow is testable with fakes.
 
 use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -51,6 +52,28 @@ pub async fn inquire_payment(
         customer_name,
     })
 }
+
+
+/// FR-10: 64-char lowercase hex SHA-256 of the payment request fields.
+/// Stored in `payments.request_hash` to detect same Idempotency-Key + different body (409).
+pub fn compute_request_hash(
+    _biller_service_id: Uuid,
+    _bill_amount: Money,
+    _biller_input_data: &Value,
+) -> String {
+    todo!("Track 3: TDD FR-10 request hash")
+}
+
+/// FR-13: Unknown payment re-query backoff schedule:
+/// - retry 0 -> +1 min
+/// - retry 1 -> +5 min
+/// - retry 2 -> +15 min
+/// - retry >= 3 -> None (wait for nightly reconciliation)
+pub fn next_requery_at(_retry_count: i16, _now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    todo!("Track 3: TDD FR-13 requery schedule")
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +209,45 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, AppError::BadRequest(msg) if msg.contains("E100")));
+    }
+
+    #[test]
+    fn request_hash_is_64_hex_chars_and_detects_body_changes() {
+        let service_id = Uuid::new_v4();
+        let fields = json!({"meter_number": "12345678"});
+
+        let h1 = compute_request_hash(service_id, dec!(350.00), &fields);
+        let h2 = compute_request_hash(service_id, dec!(350.00), &fields);
+        let h_diff_amount = compute_request_hash(service_id, dec!(351.00), &fields);
+        let h_diff_fields =
+            compute_request_hash(service_id, dec!(350.00), &json!({"meter_number": "99999999"}));
+
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h_diff_amount);
+        assert_ne!(h1, h_diff_fields);
+    }
+
+    #[test]
+    fn requery_schedule_is_1_5_15_min_then_none_for_reconciliation() {
+        use crate::shared::clock::{Clock, FixedClock};
+        use chrono::{Duration, TimeZone};
+
+        let t0 = chrono::Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+        let clock = FixedClock::at(t0);
+
+        let r1 = next_requery_at(0, clock.now()).unwrap();
+        assert_eq!(r1, t0 + Duration::minutes(1));
+
+        clock.advance(Duration::minutes(1));
+        let r2 = next_requery_at(1, clock.now()).unwrap();
+        assert_eq!(r2, clock.now() + Duration::minutes(5));
+
+        clock.advance(Duration::minutes(5));
+        let r3 = next_requery_at(2, clock.now()).unwrap();
+        assert_eq!(r3, clock.now() + Duration::minutes(15));
+
+        clock.advance(Duration::minutes(15));
+        assert_eq!(next_requery_at(3, clock.now()), None);
     }
 }
