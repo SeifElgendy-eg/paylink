@@ -33,13 +33,13 @@ Only Person 4 edits this file.
 - [x] `GET /notifications`
 
 ### Reconciliation (tests first)
-- [ ] Parse a settlement file, match by payment reference (FR-26)
-- [ ] Unknown payments resolved via Payment Processing's public API (never write `payments.status` directly)
-- [ ] `POST /reconciliation/run`, `GET /reconciliation/reports`, `PATCH /reconciliation/discrepancies/{id}/resolve`
+- [x] Parse a settlement file, match by payment reference (FR-26)
+- [ ] Unknown payments resolved via Payment Processing's public API (never write `payments.status` directly) — recorded as discrepancies + TODO until Track 3's API exists
+- [x] `POST /reconciliation/run`, `GET /reconciliation/reports`, `PATCH /reconciliation/discrepancies/{id}/resolve`
 
 ### Hard cases (write the test FIRST)
 - [x] **#5** SMS provider down → payment still Completed, 3 retries, then UNDELIVERED
-- [ ] **#7** settlement file lists a payment PayLink marked Failed → discrepancy flagged
+- [x] **#7** settlement file lists a payment PayLink marked Failed → discrepancy flagged
 - [ ] **#8** add a new biller → only `src/biller_integration/` + config change (test + git-diff evidence)
 
 ### ElectroCo v2 change request
@@ -63,6 +63,8 @@ Only Person 4 edits this file.
 ---
 
 ## Blocked by / needs from others
+- Track 1: implement `audit::record`, then un-ignore `support_resolves_a_discrepancy_once_and_it_is_audited` in `tests/reconciliation.rs`.
+- Track 3: a public "resolve Unknown payment" function (Unknown → Completed / Failed, `resolved_by = RECONCILIATION`); reconciliation calls it where the `TODO(Track 3)` is in `src/reconciliation/mod.rs`.
 - Track 1: a logged-in-customer extractor. `GET /notifications` uses a temporary `X-Account-Id` header (marked `shortcut:` in `src/notifications/routes.rs`); swap it before `final`.
 - Group (shared `PaymentEvent`): add `bill_amount`, `service_fee`, `total_amount` so the SMS can show them (FR-22 story); today the text has the reference, status and reason.
 - Track 3: publish a `PaymentEvent` on Completed / Failed / Refunded / Unknown.
@@ -70,6 +72,7 @@ Only Person 4 edits this file.
 - Track 3: review and tick their sign-off box in `docs/contracts/mock-billers.md`.
 
 ## Update log (newest first)
+- 2026-12-18 14:30 — Reconciliation: settlement CSV parser, matching (amount variance, missing, Failed-but-settled, Unknown, ghost refs), reports + discrepancies stored, `POST /reconciliation/run`, `GET /reconciliation/reports`, audited `PATCH …/resolve`; hard case #7 test (branch `track-4/reconciliation`) · next: RabbitMQ publisher
 - 2026-12-18 13:30 — Notifications: `NotificationSubscriber` (SMS + push on COMPLETED / FAILED / REFUNDED / UNKNOWN), 3 retries via `next_retry_at` + `FixedClock` then UNDELIVERED, `GET /notifications`, hard case #5 test (branch `track-4/notifications`) · next: reconciliation
 - 2026-12-18 12:45 — ElectroCo v2 adapter (`src/biller_integration/electroco_v2.rs`): meter_number→meterId etc., Decimal pounds→integer piasters (refuses fractions), HMAC-SHA256 signature, 10 s timeout; diff = biller_integration + Cargo deps only (branch `track-4/electroco-v2`) · next: notifications
 - 2026-12-18 12:00 — Compose: 4 mocks + rabbitmq:3-management (healthcheck); app depends_on them and gets ELECTROCO_URL / AQUACO_URL / TOPUPNET_URL / SMS_URL / AMQP_URL; CI and CD build mock images as `paylink-mock-<name>:local` (branch `track-4/compose-services`) · next: ElectroCo v2 adapter
@@ -89,3 +92,4 @@ Only Person 4 edits this file.
 | 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** ElectroCo v2 change request: renamed fields, amounts in piasters, signed requests; NFR-4 says only `src/biller_integration/` + config may change.<br>**Task:** `electroco_v2.rs` implementing `BillerAdapter`; unit-test mapping, piaster conversion (Decimal) and signature first. | Pure functions (`to_piasters`, `from_piasters`, `sign`, `pay_body`, `parse_result`, `parse_quote`) tested with openssl HMAC vectors, plus an in-process fake ElectroCo that checks the signature over HTTP; 10 s client timeout → `BillerError::Timeout`. | **Rejected:** reqwest's default features (native TLS needs OpenSSL headers the `rust:slim` image lacks, and billers are plain HTTP in compose) → `default-features = false`. **Rejected:** rounding a fraction of a piaster; `to_piasters` refuses it so the amount sent is exactly the one the customer approved. **Rejected:** a default `dev-secret` when `ELECTROCO_V2_SECRET` is missing; `from_env()` returns `None` so a misconfigured deploy can't sign with a known key. |
 | 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** FR-22/23 + hard case #5; Observer pattern on `PaymentEvent`.<br>**Task:** `NotificationSubscriber` implementing `EventSubscriber`: on COMPLETED / FAILED / REFUNDED / UNKNOWN write a notifications row and send SMS + push through an `SmsClient` trait (fake in tests); retry 3 times using `next_retry_at` and `FixedClock`, then UNDELIVERED; `GET /notifications`; hard case #5 test. | Subscriber inserts one row per channel and tries once; `retry_due()` picks due FAILED rows with `FOR UPDATE SKIP LOCKED`; `after_failure()` decides FAILED+1 min vs UNDELIVERED; errors are logged, never returned; `HttpSmsClient` for the real provider. | **Fixed:** the red test expected the SMS row before the PUSH row, but `ORDER BY channel` is alphabetical (PUSH < SMS); fixed the expected order in a separate `test:` commit, same assertions. |
 | 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Task:** `GET /notifications` for the logged-in customer. | No login exists yet (Track 1), so the handler reads the customer id from an `X-Account-Id` header. | **Accepted with a flag:** a `shortcut:` comment and a blocker line say this lets anyone read anyone's notifications; it must be replaced by Track 1's auth extractor before `final`. |
+| 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** FR-26 + hard case #7.<br>**Task:** Parse a settlement CSV, match by payment reference, write reconciliation_reports + reconciliation_discrepancies; resolving an UNKNOWN payment must go through Payment Processing's public API (if missing, record the discrepancy and leave a TODO); endpoints run / reports / resolve; hard case #7 test. | Pure `parse_settlement` + `reconcile` (unit-tested against the FR-26 story amounts), `run` stores report + discrepancies in one transaction, support-only endpoints, `resolve` audits in the same transaction. | **Fixed:** `audit::record` (Track 1) is still `todo!()`; kept the audit call (rule 4) and marked only the resolve-audit test `#[ignore]` with a reason instead of skipping the audit or writing `audit_logs` ourselves. **Rejected:** writing `payments.status` for UNKNOWN payments; they stay discrepancies with a `TODO(Track 3)`. |
