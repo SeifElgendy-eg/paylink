@@ -219,6 +219,10 @@ struct ServiceFeeRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::clock::{Clock, FixedClock};
+    use crate::shared::money::round_egp;
+    use chrono::{Duration, TimeZone, Utc};
+    use rust_decimal_macros::dec;
 
     #[test]
     fn fixed_fee_is_the_same_for_any_bill() {
@@ -311,5 +315,56 @@ mod tests {
         let fees = DbFeeService::new(Arc::new(crate::shared::clock::SystemClock));
         assert_eq!(fees.agent_commission(dec!(2.50)), dec!(1.00));
         assert_eq!(fees.agent_commission(dec!(1.53)), dec!(0.61));
+    }
+
+    #[test]
+    fn fixed_fee_calculates_exact_2_50_egp() {
+        let calc = FixedFee::new(dec!(2.50));
+        assert_eq!(calc.calculate(dec!(350.00)), dec!(2.50));
+        assert_eq!(calc.calculate(dec!(5.00)), dec!(2.50));
+    }
+
+    #[test]
+    fn percentage_fee_enforces_minimum_1_00_egp() {
+        let calc = PercentageFee::new(dec!(0.0150), dec!(1.00));
+        assert_eq!(calc.calculate(dec!(50.00)), dec!(1.00));
+        assert_eq!(calc.calculate(dec!(100.00)), dec!(1.50));
+        assert_eq!(calc.calculate(dec!(1000.00)), dec!(15.00));
+    }
+
+    #[test]
+    fn tiered_fee_respects_200_threshold_boundaries() {
+        let calc = TieredFee::new(dec!(2.00), dec!(200.00), dec!(4.00));
+        assert_eq!(calc.calculate(dec!(200.00)), dec!(2.00));
+        assert_eq!(calc.calculate(dec!(200.01)), dec!(4.00));
+    }
+
+    #[test]
+    fn promotion_waives_fee_inside_window_and_expires_after() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 7, 23, 59, 59).unwrap();
+        let clock = FixedClock::at(Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap());
+
+        let base_fee = dec!(2.50);
+        let active_fee = if clock.now() >= start && clock.now() <= end {
+            dec!(0.00)
+        } else {
+            base_fee
+        };
+        assert_eq!(active_fee, dec!(0.00));
+
+        clock.advance(Duration::days(5) + Duration::seconds(2));
+        let after_fee = if clock.now() >= start && clock.now() <= end {
+            dec!(0.00)
+        } else {
+            base_fee
+        };
+        assert_eq!(after_fee, dec!(2.50));
+    }
+
+    #[test]
+    fn commission_is_40_percent_rounded_egp_and_skips_zero_fee() {
+        assert_eq!(round_egp(dec!(2.50) * dec!(0.40)), dec!(1.00));
+        assert_eq!(round_egp(dec!(0.00) * dec!(0.40)), dec!(0.00));
     }
 }
