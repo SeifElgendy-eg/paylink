@@ -32,7 +32,7 @@ pub trait EventPublisher: Send + Sync {
 }
 
 /// A subscriber couldn't handle an event right now (e.g. its database is
-/// down). The consumer requeues the event and tries again, a few times.
+/// down). The consumer waits and tries again, a few times.
 #[derive(Debug, thiserror::Error)]
 #[error("subscriber failed: {0}")]
 pub struct SubscriberError(pub String);

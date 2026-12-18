@@ -299,7 +299,7 @@ impl NotificationSubscriber {
 #[async_trait]
 impl EventSubscriber for NotificationSubscriber {
     /// A provider outage is not an error (the row is stored and retried).
-    /// A database error is returned so the consumer requeues the event; it
+    /// A database error is returned so the consumer retries the event; it
     /// never reaches the payment, which published and moved on (hard case #5).
     async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
         let Some(message) = message_for(event) else {
