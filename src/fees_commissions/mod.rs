@@ -388,3 +388,6 @@ mod tests {
         assert_eq!(round_egp(dec!(0.00) * dec!(0.40)), dec!(0.00));
     }
 }
+
+#[cfg(test)]
+mod cp2_red_tests;
