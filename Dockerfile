@@ -5,6 +5,8 @@ COPY src/ src/
 # Migrations are embedded into the binary at compile time (sqlx::migrate!).
 COPY migrations/ migrations/
 COPY seed/ seed/
+# The demo page is embedded at compile time (include_str!).
+COPY static/ static/
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
