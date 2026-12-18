@@ -12,6 +12,7 @@
 //! state on the payments row (no history table). See docs/design ER note.
 
 pub mod routes;
+pub mod service;
 mod state;
 
 use chrono::{DateTime, Utc};
