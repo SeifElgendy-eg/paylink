@@ -346,3 +346,116 @@ async fn event_published_while_broker_is_down_arrives_when_it_is_back() {
     .expect("event delivered after the broker came back");
     assert_eq!(arrived, event);
 }
+
+/// How many consumers RabbitMQ sees on `queue` (passive declare: no change).
+async fn consumer_count(url: &str, queue: &str) -> u32 {
+    let connection = lapin::Connection::connect(url, lapin::ConnectionProperties::default())
+        .await
+        .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    let declared = channel
+        .queue_declare(
+            queue.into(),
+            lapin::options::QueueDeclareOptions {
+                passive: true,
+                ..Default::default()
+            },
+            lapin::types::FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    declared.consumer_count()
+}
+
+// spawn_workers puts 8 consumers on the notification queue, so a slow SMS
+// provider holds up one event, not all of them.
+#[sqlx::test]
+async fn notification_workers_run_8_consumers_on_one_queue(pool: sqlx::PgPool) {
+    use common::*;
+    use paylink::notifications::{NotificationSubscriber, spawn_workers};
+    use paylink::shared::clock::FixedClock;
+
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    let subscriber = Arc::new(NotificationSubscriber::new(
+        pool,
+        Arc::new(FakeSms::default()),
+        Arc::new(FixedClock::at(start_time())),
+    ));
+    spawn_workers(subscriber, url.clone(), &queue, true);
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while consumer_count(&url, &queue).await < 8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert_eq!(consumer_count(&url, &queue).await, 8);
+}
+
+// The same event delivered to several consumers at once (redelivery, or a
+// payment that published twice) still sends one SMS and one push: the
+// per-payment lock in notify() lets only the first insert rows.
+#[sqlx::test]
+async fn parallel_consumers_never_double_send(pool: sqlx::PgPool) {
+    use common::*;
+    use paylink::notifications::{NotificationSubscriber, spawn_workers};
+    use paylink::shared::clock::FixedClock;
+
+    let Ok(url) = std::env::var("AMQP_URL") else {
+        eprintln!("skipped: AMQP_URL not set");
+        return;
+    };
+    let customer = insert_customer(&pool, "01077777777").await;
+    let (_, service) = insert_biller_service(&pool, "ELECTROCO").await;
+    let payment = insert_payment(
+        &pool,
+        customer,
+        service,
+        "PAY-MQ-PAR",
+        PaymentStatus::Completed,
+    )
+    .await;
+    let sms = FakeSms::default();
+    let queue = format!("test.{}", Uuid::new_v4());
+    declare_queue(&url, &queue, true).await.unwrap();
+    spawn_workers(
+        Arc::new(NotificationSubscriber::new(
+            pool.clone(),
+            Arc::new(sms.clone()),
+            Arc::new(FixedClock::at(start_time())),
+        )),
+        url.clone(),
+        &queue,
+        true,
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while consumer_count(&url, &queue).await < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+
+    let publisher = RabbitMqPublisher::new(url);
+    let event = event(payment, customer, "PAY-MQ-PAR", PaymentStatus::Completed);
+    for _ in 0..10 {
+        publisher.publish(event.clone()).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while sms.attempts() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // let every copy finish
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE payment_id = $1")
+        .bind(payment)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2, "one SMS row + one push row");
+    assert_eq!(sms.attempts(), 2, "each sent once");
+}
