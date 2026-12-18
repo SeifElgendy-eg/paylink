@@ -23,7 +23,7 @@ Only Person 4 edits this file.
 ### CI early
 - [x] Postgres service in GitHub Actions, migrations run, `DATABASE_URL` set → DB tests run on every PR
 - [x] `cargo-llvm-cov` domain coverage in CI: below 70% is flagged now
-- [ ] Switch `ENFORCE_COVERAGE` to "true" in `ci.yml` once features land (before tagging `final`) so below 70% fails
+- [x] Switch `ENFORCE_COVERAGE` to "true" in `ci.yml` once features land (before tagging `final`) so below 70% fails
 - [x] Fix double CI runs on PRs + cargo cache (from Phase 1 backlog)
 
 ### Events — Observer (tests first)

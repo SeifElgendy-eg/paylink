@@ -16,7 +16,7 @@ env:
   COVERAGE_MIN: 70
   # "false" = below-target coverage is FLAGGED (warning + summary).
   # Switch to "true" once the features are in (before tagging `final`) to FAIL the build.
-  ENFORCE_COVERAGE: "false"
+  ENFORCE_COVERAGE: "true"
   # Not domain logic: wiring, entry point, HTTP routes, config and test fakes.
   COVERAGE_IGNORE: '(src/main\.rs|src/app\.rs|/routes\.rs|src/shared/config\.rs|src/testing/|tests/)'
 
