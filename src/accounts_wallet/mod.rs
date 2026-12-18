@@ -8,11 +8,15 @@
 //! Public contract below is used by Track 2 (commissions, refunds) and
 //! Track 3 (payments). Change it only after telling the group.
 
+pub mod auth;
+pub mod idempotency;
 pub mod routes;
+pub mod service;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
+use utoipa::ToSchema;
 use uuid::{Uuid, uuid};
 
 use crate::shared::error::AppResult;
@@ -23,7 +27,7 @@ pub const SYSTEM_ACCOUNT_ID: Uuid = uuid!("00000000-0000-0000-0000-000000000001"
 /// The SYSTEM account's "PayLink revenue" wallet.
 pub const SYSTEM_WALLET_ID: Uuid = uuid!("00000000-0000-0000-0000-000000000002");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AccountRole {
@@ -33,7 +37,7 @@ pub enum AccountRole {
     Admin,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum VerificationLevel {
@@ -46,7 +50,7 @@ pub enum VerificationLevel {
 /// - `Hold`: moves available -> held
 /// - `ReleaseHold`: moves held -> available
 /// - `FinalCharge`: removes from held
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum LedgerEntryType {
@@ -68,6 +72,11 @@ pub struct WalletBalance {
 /// What other modules may do to a wallet. Every method takes the caller's
 /// open transaction (`conn`) so the ledger row and the audit row are written
 /// atomically with the caller's own changes (NFR-5).
+///
+/// The real implementation (`DbWallet`) records the FR-25 audit row for each
+/// ledger movement itself, in the caller's transaction. Callers must not
+/// duplicate that ledger audit row; they may still add their own higher-level
+/// payment-state or admin audit rows in the same transaction.
 #[async_trait]
 pub trait WalletService: Send + Sync {
     async fn balance(&self, conn: &mut PgConnection, account_id: Uuid) -> AppResult<WalletBalance>;
@@ -83,6 +92,8 @@ pub trait WalletService: Send + Sync {
     ) -> AppResult<()>;
 
     /// Payment failed: give the held amount back to available.
+    /// `amount` must equal what this payment currently holds; otherwise
+    /// `AppError::Rejected` (one payment cannot use another payment's hold).
     async fn release_hold(
         &self,
         conn: &mut PgConnection,
@@ -92,6 +103,8 @@ pub trait WalletService: Send + Sync {
     ) -> AppResult<()>;
 
     /// Payment completed: turn the hold into a final charge.
+    /// `amount` must equal what this payment currently holds; otherwise
+    /// `AppError::Rejected` (one payment cannot use another payment's hold).
     async fn capture(
         &self,
         conn: &mut PgConnection,
@@ -100,13 +113,14 @@ pub trait WalletService: Send + Sync {
         payment_id: Uuid,
     ) -> AppResult<()>;
 
-    /// Add money: TOP_UP, REFUND, COMMISSION, FEE_INCOME.
+    /// Add money: REFUND, COMMISSION, FEE_INCOME only. Other entry types are
+    /// `AppError::BadRequest` (top-ups go through `credit_top_up` so the
+    /// ledger row is linked to `top_ups`).
     ///
     /// Always pass the `payment_id` the money belongs to (FEE_INCOME,
     /// COMMISSION, REFUND) and the `refund_request_id` for a REFUND. The
     /// database allows one ledger entry per (payment, type), so a retried
-    /// commission or fee can't be paid twice — but only if `payment_id` is set.
-    /// TOP_UP passes `None` for both (it's linked through `top_ups`).
+    /// commission or fee can't be paid twice.
     ///
     /// A failed payment (Failed -> Refunded) gets its money back with
     /// `release_hold` ONLY. `REFUND` is only for an approved refund request on

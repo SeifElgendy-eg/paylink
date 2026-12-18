@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::shared::error::AppResult;
+use crate::shared::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -30,6 +30,28 @@ pub struct AuditEntry {
 }
 
 /// Write one audit row inside the caller's transaction.
-pub async fn record(_conn: &mut PgConnection, _entry: AuditEntry) -> AppResult<()> {
-    todo!("Track 1: INSERT INTO audit_logs ...")
+pub async fn record(conn: &mut PgConnection, entry: AuditEntry) -> AppResult<()> {
+    // The database CHECK enforces this too; fail clearly before touching the DB.
+    let actor_account_id = match entry.actor_type {
+        ActorType::User => Some(entry.actor_account_id.ok_or_else(|| {
+            AppError::BadRequest("USER audit entries need an actor_account_id".into())
+        })?),
+        ActorType::System | ActorType::Biller => None,
+    };
+
+    sqlx::query(
+        "INSERT INTO audit_logs
+             (actor_account_id, actor_type, action, entity_type, entity_id, reason)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(actor_account_id)
+    .bind(entry.actor_type)
+    .bind(&entry.action)
+    .bind(&entry.entity_type)
+    .bind(entry.entity_id)
+    .bind(&entry.reason)
+    .execute(conn)
+    .await?;
+
+    Ok(())
 }
