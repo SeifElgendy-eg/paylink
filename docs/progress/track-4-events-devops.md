@@ -14,10 +14,10 @@ Only Person 4 edits this file.
 
 ### Start now (Track 3's tests need these first)
 - [x] Fill in `docs/contracts/mock-billers.md` with Track 3 (Track 3 sign-off pending)
-- [ ] ElectroCo mock (REST/JSON) with `?delay_ms=` and `?force_fail=true`
-- [ ] AquaCo mock (SOAP/XML) with fault switches
-- [ ] TopUpNet mock — accepts, then POSTs callback to `/callbacks/topupnet` (can send it twice)
-- [ ] Fake SMS/push provider with a `?down=true` (or env) switch — needed for hard case #5
+- [x] ElectroCo mock (REST/JSON) with `?delay_ms=` and `?force_fail=true`
+- [x] AquaCo mock (SOAP/XML) with fault switches
+- [x] TopUpNet mock — accepts, then POSTs callback to `/callbacks/topupnet` (can send it twice)
+- [x] Fake SMS/push provider with a `?down=true` (or env) switch — needed for hard case #5
 - [ ] docker-compose: app + Postgres 17 + RabbitMQ + 3 mock billers + SMS mock (one Dockerfile per runnable component)
 
 ### CI early
@@ -66,6 +66,7 @@ Only Person 4 edits this file.
 - Track 3: review and tick their sign-off box in `docs/contracts/mock-billers.md`.
 
 ## Update log (newest first)
+- 2026-12-18 11:30 — Mock billers: electroco (v1+v2, 9001), aquaco (SOAP, 9002), topupnet (202 + callback, 9003), sms (9004); each its own crate + Dockerfile, tests first; CI now runs the mocks' fmt/clippy/tests (branch `track-4/mock-billers`) · next: compose services
 - 2026-12-18 10:30 — Mock biller contracts filled in: ElectroCo v1/v2, AquaCo SOAP, TopUpNet callback, SMS provider, settlement CSV, BillerResult mapping (branch `track-4/mock-contracts`) · next: mock billers
 - 2026-12-17 22:20 — CI/CD done by Shade + Claude (branch `track-4/ci-cd`): single CI runs + cache, coverage report vs 70%, image build + compose smoke test, CD with health check + automatic rollback, app runs migrations on startup. · next: mock billers
 
@@ -75,3 +76,5 @@ Only Person 4 edits this file.
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-17 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** Course needs a GitHub Actions pipeline that builds, lints, tests, reports coverage, builds images and deploys locally with health check + rollback.<br>**Task:** Set up CI/CD for the Rust/Axum app. | Single-run CI with cache, cargo-llvm-cov coverage (flag below 70%, switch to enforce later), image build + compose smoke test; CD on main pushes to GHCR, deploys, checks /health, promotes to :stable or rolls back; app runs migrations at startup. | **Fixed:** First design ran migrations normally, which would make a rollback fail (old release refuses a DB migrated by a newer one). Added `set_ignore_missing(true)` so the rolled-back version still starts. |
 | 2026-12-18 | Shade | Design | Claude (Claude Opus 5.5) | **Context:** Track 3's adapters and Track 4's mocks need one agreed wire format.<br>**Task:** Fill in `docs/contracts/mock-billers.md` with exact bodies for ElectroCo v1/v2, AquaCo SOAP, TopUpNet callback, SMS provider and settlement CSV, mapped to `BillerResult`. | Request/response examples per endpoint, a v1→v2 rename table, HMAC-SHA256 over the raw body, SOAP fault with `AQ-102`, TopUpNet `202` + callback, a reply→`BillerOutcome` table. | **Fixed:** the draft had no status query for AquaCo and TopUpNet, but `BillerAdapter::query_status` needs one for every biller, so `SOAPAction: Status` and `GET /topups/{reference}` were added. |
+| 2026-12-18 | Shade | Implementation | Claude (Claude Opus 5.5) | **Context:** Track 3 needs runnable mocks matching `docs/contracts/mock-billers.md`.<br>**Task:** One tiny standalone Axum crate per mock (electroco, aquaco, topupnet, sms) with a Dockerfile, tests first for each contract + `delay_ms` / `force_fail` / `duplicate_callback` / `down`. | Four crates with in-memory state; red→green commit pair per mock (35 tests); ElectroCo v2 checks HMAC-SHA256 over the raw body; AquaCo answers SOAP faults with HTTP 500; TopUpNet calls back after 100 ms. | **Fixed:** the first TopUpNet `delay_ms` test really slept; changed to `#[tokio::test(start_paused = true)]` like the others so no test waits on the wall clock (AGENTS rule 11 spirit). |
+| 2026-12-18 | Shade | DevOps | Claude (Claude Opus 5.5) | **Context:** mocks are separate crates.<br>**Task:** make sure CI runs their tests. | Added a CI step looping over `mock_billers/*/Cargo.toml` (fmt, clippy, test) with a shared `target/mocks` dir. | **Fixed:** root `cargo test` silently skips nested crates, so without this step the mock tests would never run in CI. Rejected making the root a Cargo workspace: the app Dockerfile only copies `src/`, so a workspace would break the image build. |
