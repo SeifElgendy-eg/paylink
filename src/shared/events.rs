@@ -82,6 +82,7 @@ pub struct RabbitMqPublisher {
 /// queued events; an outbox table is the upgrade if that matters.
 const PUBLISH_QUEUE: usize = 10_000;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const RESEND_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl RabbitMqPublisher {
@@ -144,19 +145,25 @@ async fn send(
         *link = Some((connection, channel));
     }
     let (_, channel) = link.as_ref().expect("just opened");
-    let confirmation = channel
-        .basic_publish(
-            EXCHANGE.into(),
-            "".into(),
-            BasicPublishOptions::default(),
-            body,
-            lapin::BasicProperties::default()
-                .with_content_type("application/json".into())
-                .with_delivery_mode(2), // persistent
-        )
+    let publish = async {
+        channel
+            .basic_publish(
+                EXCHANGE.into(),
+                "".into(),
+                BasicPublishOptions::default(),
+                body,
+                lapin::BasicProperties::default()
+                    .with_content_type("application/json".into())
+                    .with_delivery_mode(2), // persistent
+            )
+            .await?
+            .await
+    };
+    // A broker that hangs on an open connection must not stall the sender:
+    // give up, reconnect and resend (a duplicate is fine, subscribers dedupe).
+    let confirmation = tokio::time::timeout(CONFIRM_TIMEOUT, publish)
         .await
-        .map_err(|e| e.to_string())?
-        .await
+        .map_err(|_| "no confirm from the broker in time".to_string())?
         .map_err(|e| e.to_string())?;
     if confirmation.is_nack() {
         return Err("broker refused the event".into());
