@@ -2,12 +2,18 @@
 #![allow(dead_code)] // each test file uses a different subset
 
 use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use chrono::{DateTime, TimeZone, Utc};
+use http_body_util::BodyExt;
 use paylink::notifications::{Channel, SendError, SmsClient};
 use paylink::payment_processing::PaymentStatus;
 use paylink::shared::events::PaymentEvent;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 pub fn start_time() -> DateTime<Utc> {
@@ -48,10 +54,17 @@ impl SmsClient for FakeSms {
     }
 }
 
+/// Insert a customer and its EGP wallet (every account has one).
 pub async fn insert_customer(pool: &PgPool, phone: &str) -> Uuid {
     sqlx::query_scalar(
-        "INSERT INTO accounts (full_name, phone_number, email, password_hash, role, verification_level)
-         VALUES ('Test Customer', $1, $1 || '@test.local', 'hash', 'CUSTOMER', 'BASIC') RETURNING id",
+        "WITH new_account AS (
+             INSERT INTO accounts (full_name, phone_number, email, password_hash, role, verification_level)
+             VALUES ('Test Customer', $1, $1 || '@test.local', 'hash', 'CUSTOMER', 'BASIC')
+             RETURNING id
+         ), new_wallet AS (
+             INSERT INTO wallets (account_id) SELECT id FROM new_account
+         )
+         SELECT id FROM new_account",
     )
     .bind(phone)
     .fetch_one(pool)
@@ -133,4 +146,165 @@ pub async fn insert_support(pool: &PgPool, phone: &str) -> Uuid {
     .fetch_one(pool)
     .await
     .unwrap()
+}
+
+// ---------------------------------------------------------------- Track 1 helpers
+
+/// The app built from a `#[sqlx::test]` pool.
+pub fn app(pool: PgPool) -> Router {
+    paylink::app::build_router(paylink::app::AppState::from_pool(pool))
+}
+
+pub fn bearer(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("valid header"),
+    );
+    headers
+}
+
+pub fn json_request(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("valid request"),
+        None => builder.body(Body::empty()).expect("valid request"),
+    }
+}
+
+pub async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(request).await.expect("router call");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, body)
+}
+
+pub async fn register(
+    app: &Router,
+    phone: &str,
+    email: &str,
+    password: &str,
+) -> (StatusCode, Value) {
+    send(
+        app,
+        json_request(
+            "POST",
+            "/auth/register",
+            None,
+            Some(json!({
+                "full_name": "Test User",
+                "phone_number": phone,
+                "email": email,
+                "password": password,
+            })),
+        ),
+    )
+    .await
+}
+
+pub async fn login(app: &Router, identifier: &str, password: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        json_request(
+            "POST",
+            "/auth/login",
+            None,
+            Some(json!({ "identifier": identifier, "password": password })),
+        ),
+    )
+    .await
+}
+
+/// Register a customer and log in; returns `(account_id, token)`.
+pub async fn register_customer(app: &Router, phone: &str) -> (Uuid, String) {
+    let email = format!("{phone}@test.local");
+    let (status, body) = register(app, phone, &email, "password123").await;
+    assert_eq!(status, StatusCode::CREATED, "register failed: {body}");
+    let account_id = body["account_id"]
+        .as_str()
+        .expect("account_id")
+        .parse()
+        .expect("uuid");
+    let (status, body) = login(app, &email, "password123").await;
+    assert_eq!(status, StatusCode::OK, "login failed: {body}");
+    (
+        account_id,
+        body["token"].as_str().expect("token").to_string(),
+    )
+}
+
+/// Register a customer, promote it to SUPPORT in the database, then log in.
+pub async fn register_support(app: &Router, pool: &PgPool, phone: &str) -> (Uuid, String) {
+    let (account_id, _) = register_customer(app, phone).await;
+    sqlx::query(
+        "UPDATE accounts SET role = 'SUPPORT', verification_level = 'VERIFIED' WHERE id = $1",
+    )
+    .bind(account_id)
+    .execute(pool)
+    .await
+    .expect("promote to support");
+    let email = format!("{phone}@test.local");
+    let (status, body) = login(app, &email, "password123").await;
+    assert_eq!(status, StatusCode::OK, "support login failed: {body}");
+    (
+        account_id,
+        body["token"].as_str().expect("token").to_string(),
+    )
+}
+
+pub async fn wallet_id(pool: &PgPool, account_id: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM wallets WHERE account_id = $1")
+        .bind(account_id)
+        .fetch_one(pool)
+        .await
+        .expect("wallet")
+}
+
+/// Put money in a wallet without going through the endpoint.
+pub async fn seed_top_up(pool: &PgPool, account_id: Uuid, amount: rust_decimal::Decimal) -> Uuid {
+    let wallet_id = wallet_id(pool, account_id).await;
+    let reference = format!("TOPUP-{}", Uuid::new_v4());
+    let top_up_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO top_ups (wallet_id, amount, method, reference)
+         VALUES ($1, $2, 'SIMULATED_CARD', $3) RETURNING id",
+    )
+    .bind(wallet_id)
+    .bind(amount)
+    .bind(&reference)
+    .fetch_one(pool)
+    .await
+    .expect("top up");
+    sqlx::query(
+        "INSERT INTO ledger_entries (wallet_id, top_up_id, type, amount, reference)
+         VALUES ($1, $2, 'TOP_UP', $3, $4)",
+    )
+    .bind(wallet_id)
+    .bind(top_up_id)
+    .bind(amount)
+    .bind(&reference)
+    .execute(pool)
+    .await
+    .expect("top-up ledger row");
+    top_up_id
 }

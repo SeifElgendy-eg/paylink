@@ -3,6 +3,7 @@
 //! Each track only edits its OWN `routes.rs`. This file already merges all of
 //! them, so nobody needs to touch it to add an endpoint (fewer merge conflicts).
 
+use axum::response::Html;
 use axum::{Json, Router, routing::get};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -18,6 +19,8 @@ pub struct AppState {
     pub db: PgPool,
     /// Where payment events go (RabbitMQ in production; hard case #5).
     pub events: Arc<dyn EventPublisher>,
+    /// HS256 secret for login tokens (`JWT_SECRET`).
+    pub jwt_secret: Arc<str>,
 }
 
 impl AppState {
@@ -27,16 +30,28 @@ impl AppState {
         let db = PgPoolOptions::new()
             .max_connections(config.db_max_connections)
             .connect_lazy(&config.database_url)?;
-        Ok(Self { db, events })
+        let jwt_secret = match std::env::var("JWT_SECRET") {
+            Ok(secret) => secret,
+            Err(_) => {
+                tracing::warn!("JWT_SECRET not set; using the development secret");
+                crate::accounts_wallet::auth::TEST_JWT_SECRET.to_string()
+            }
+        };
+        Ok(Self {
+            db,
+            events,
+            jwt_secret: jwt_secret.into(),
+        })
     }
 
     /// State for tests that use a pool from `#[sqlx::test]`. Events go to an
     /// `InMemoryPublisher`; to assert on them, build
-    /// `AppState { db, events: Arc::new(publisher.clone()) }` instead.
+    /// `AppState { db, events: Arc::new(publisher.clone()), jwt_secret }` instead.
     pub fn from_pool(db: PgPool) -> Self {
         Self {
             db,
             events: Arc::new(InMemoryPublisher::default()),
+            jwt_secret: crate::accounts_wallet::auth::TEST_JWT_SECRET.into(),
         }
     }
 }
@@ -45,6 +60,12 @@ impl AppState {
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     health,
+    crate::accounts_wallet::routes::register,
+    crate::accounts_wallet::routes::login,
+    crate::accounts_wallet::routes::verify,
+    crate::accounts_wallet::routes::block,
+    crate::accounts_wallet::routes::wallet_me,
+    crate::accounts_wallet::routes::top_up,
     crate::notifications::routes::list,
     crate::reconciliation::routes::run,
     crate::reconciliation::routes::reports,
@@ -54,6 +75,7 @@ pub struct ApiDoc;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(demo_page))
         .route("/health", get(health))
         .route("/api-docs/openapi.json", get(openapi))
         .merge(crate::accounts_wallet::routes::router())
@@ -70,6 +92,11 @@ pub fn build_router(state: AppState) -> Router {
 #[utoipa::path(get, path = "/health", responses((status = 200, description = "The app is up")))]
 async fn health() -> Json<Value> {
     Json(json!({ "status": "Healthy" }))
+}
+
+/// Track 1's demo page: plain HTML that calls the API from the browser.
+async fn demo_page() -> Html<&'static str> {
+    Html(include_str!("../static/index.html"))
 }
 
 async fn openapi() -> Json<utoipa::openapi::OpenApi> {

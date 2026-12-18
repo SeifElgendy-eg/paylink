@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PayLink demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+    section { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+    input, button { padding: .4rem .6rem; margin: .2rem 0; }
+    pre { background: #f6f6f6; padding: .6rem; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>PayLink</h1>
+
+  <section id="auth">
+    <h2>Login / Register</h2>
+    <input id="full_name" placeholder="Full name (register)">
+    <input id="phone" placeholder="Phone number">
+    <input id="email" placeholder="Email">
+    <input id="password" type="password" placeholder="Password">
+    <button id="register">Register</button>
+    <button id="login">Login</button>
+  </section>
+
+  <section id="wallet">
+    <h2>Wallet</h2>
+    <button id="refresh-wallet">Refresh balance</button>
+    <input id="amount" placeholder="Amount (EGP)" value="100.00">
+    <button id="top-up">Top-up</button>
+  </section>
+
+  <section id="pay">
+    <h2>Pay a bill</h2>
+    <p>Pay electricity, water or mobile bills from your wallet balance (use the API docs for biller fields).</p>
+    <button id="refresh-history">Show history</button>
+  </section>
+
+  <pre id="output"></pre>
+
+  <script>
+    let token = null;
+    const out = (value) => { document.getElementById('output').textContent =
+      typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
+    const call = async (method, path, body) => {
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(`${res.status}: ${JSON.stringify(data)}`);
+      return data;
+    };
+    const register = () => call('POST', '/auth/register', {
+      full_name: full_name.value, phone_number: phone.value, email: email.value, password: password.value,
+    }).then(out).catch(out);
+    const login = () => call('POST', '/auth/login', { identifier: email.value || phone.value, password: password.value })
+      .then((data) => { token = data.token; out(data); }).catch(out);
+    const wallet = () => call('GET', '/wallets/me').then(out).catch(out);
+    const topUp = () => call('POST', '/wallets/top-up', { amount: amount.value, method: 'SIMULATED_CARD' })
+      .then((data) => { out(data); return wallet(); }).catch(out);
+
+    document.getElementById('register').onclick = register;
+    document.getElementById('login').onclick = login;
+    document.getElementById('refresh-wallet').onclick = wallet;
+    document.getElementById('top-up').onclick = topUp;
+    document.getElementById('refresh-history').onclick = wallet;
+  </script>
+</body>
+</html>
