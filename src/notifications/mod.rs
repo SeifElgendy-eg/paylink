@@ -88,8 +88,17 @@ impl HttpSmsClient {
 
     /// From config: `SMS_URL`.
     pub fn from_env() -> Self {
-        Self::new(std::env::var("SMS_URL").unwrap_or_else(|_| "http://localhost:9004".into()))
+        Self::new(sms_url(std::env::var("SMS_URL").ok()))
     }
+}
+
+/// `SMS_URL`, or the local mock with a warning (a forgotten variable would
+/// otherwise look like an SMS outage).
+fn sms_url(configured: Option<String>) -> String {
+    configured.unwrap_or_else(|| {
+        tracing::warn!("SMS_URL not set: sending SMS to the local mock at http://localhost:9004");
+        "http://localhost:9004".into()
+    })
 }
 
 #[async_trait]
