@@ -53,8 +53,10 @@ async fn published_event_reaches_the_subscriber() {
         loop {
             publisher.publish(event.clone()).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Some(first) = recorder.0.lock().unwrap().first().cloned() {
-                return first;
+            // The exchange is fanout: parallel tests' events arrive here too.
+            let seen = recorder.0.lock().unwrap().clone();
+            if let Some(ours) = seen.into_iter().find(|e| e.payment_id == event.payment_id) {
+                return ours;
             }
         }
     })
@@ -133,15 +135,20 @@ async fn event_over_rabbitmq_creates_notifications(pool: sqlx::PgPool) {
     assert_eq!(sms.attempts(), 2);
 }
 
-/// Fails the first `fail_times` deliveries (like a database outage), then succeeds.
+/// Fails the first `fail_times` deliveries of ITS event (like a database
+/// outage), then succeeds. Other tests' events (fanout exchange) are ignored.
 struct Flaky {
+    payment_id: Uuid,
     fail_times: usize,
     calls: Mutex<usize>,
 }
 
 #[async_trait]
 impl EventSubscriber for Flaky {
-    async fn on_event(&self, _event: &PaymentEvent) -> Result<(), SubscriberError> {
+    async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
+        if event.payment_id != self.payment_id {
+            return Ok(());
+        }
         let mut calls = self.calls.lock().unwrap();
         *calls += 1;
         if *calls <= self.fail_times {
@@ -152,9 +159,9 @@ impl EventSubscriber for Flaky {
     }
 }
 
-fn sample_event() -> PaymentEvent {
+fn sample_event(payment_id: Uuid) -> PaymentEvent {
     PaymentEvent {
-        payment_id: Uuid::new_v4(),
+        payment_id,
         reference: "PAY-MQ-RETRY".into(),
         customer_account_id: Uuid::new_v4(),
         status: PaymentStatus::Failed,
@@ -172,7 +179,7 @@ async fn deliveries_until_settled(url: String, subscriber: Arc<Flaky>, expected:
     let queue = format!("test.{}", Uuid::new_v4());
     declare_queue(&url, &queue, true).await.unwrap(); // bound before we publish
     RabbitMqPublisher::new(url.clone())
-        .publish(sample_event())
+        .publish(sample_event(subscriber.payment_id))
         .await;
     let consumer = subscriber.clone();
     tokio::spawn(async move { consume(&url, &queue, true, consumer).await });
@@ -194,6 +201,7 @@ async fn failed_delivery_is_requeued_and_handled_later() {
         return;
     };
     let flaky = Arc::new(Flaky {
+        payment_id: Uuid::new_v4(),
         fail_times: 1,
         calls: Mutex::new(0),
     });
@@ -208,6 +216,7 @@ async fn always_failing_message_stops_after_three_redeliveries() {
         return;
     };
     let broken = Arc::new(Flaky {
+        payment_id: Uuid::new_v4(),
         fail_times: usize::MAX,
         calls: Mutex::new(0),
     });
