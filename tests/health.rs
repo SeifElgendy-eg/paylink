@@ -70,3 +70,29 @@ async fn state_hands_out_its_event_publisher() {
     state.events.publish(event.clone()).await;
     assert_eq!(*events.published.lock().unwrap(), vec![event]);
 }
+
+// The OpenAPI document lists every annotated endpoint (AGENTS §8).
+#[tokio::test]
+async fn openapi_json_lists_the_endpoints() {
+    let response = test_app()
+        .oneshot(
+            Request::get("/api-docs/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for path in [
+        "/health",
+        "/notifications",
+        "/reconciliation/run",
+        "/reconciliation/reports",
+        "/reconciliation/discrepancies/{id}/resolve",
+    ] {
+        assert!(doc["paths"][path].is_object(), "{path} missing from {doc}");
+    }
+}
