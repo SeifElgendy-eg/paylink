@@ -49,7 +49,7 @@ Only Person 1 edits this file.
 - [ ] Help Track 3 with hard case tests #1 and #4
 
 ### Docs
-- [ ] ADR-1: architecture style (modular monolith) — copy `docs/adr/0000-template.md` → `0001-architecture-style.md`
+- [x] ADR-1: architecture style (modular monolith) — copy `docs/adr/0000-template.md` → `0001-architecture-style.md`
 - [ ] 1-page quality analysis
 - [ ] Assemble final report (≤ 15 pages) — follow `docs/report/final-report-outline.md`
 
