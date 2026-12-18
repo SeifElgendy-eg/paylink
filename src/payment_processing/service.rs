@@ -497,30 +497,316 @@ pub struct PaymentDetails {
     pub ledger_entries: Vec<LedgerEntrySummary>,
 }
 
+/// Shared settlement helper for callbacks (FR-14) and re-queries (FR-13).
+async fn settle_payment(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    record: &PaymentRecord,
+    res: &crate::biller_integration::BillerResult,
+    source: ResolutionSource,
+    deps: &PaymentDeps<'_>,
+    now: DateTime<Utc>,
+) -> AppResult<(PaymentRecord, Option<String>)> {
+    match res.outcome {
+        BillerOutcome::Success => {
+            deps.wallet
+                .capture(
+                    tx,
+                    record.customer_account_id,
+                    record.total_amount,
+                    record.id,
+                )
+                .await?;
+            if record.service_fee > Money::ZERO {
+                deps.wallet
+                    .credit(
+                        tx,
+                        SYSTEM_ACCOUNT_ID,
+                        record.service_fee,
+                        LedgerEntryType::FeeIncome,
+                        &record.reference,
+                        Some(record.id),
+                        None,
+                    )
+                    .await?;
+            }
+            if let Some(agent_id) = record.agent_account_id {
+                let commission = deps.fees.agent_commission(record.service_fee);
+                if commission > Money::ZERO {
+                    deps.wallet
+                        .credit(
+                            tx,
+                            agent_id,
+                            commission,
+                            LedgerEntryType::Commission,
+                            &record.reference,
+                            Some(record.id),
+                            None,
+                        )
+                        .await?;
+                }
+            }
+
+            let updated = sqlx::query_as::<_, PaymentRecord>(&format!(
+                "UPDATE payments
+                 SET status = $2, biller_reference = COALESCE($3, biller_reference),
+                     resolved_by = $4, next_requery_at = NULL,
+                     completed_at = $5, updated_at = $5
+                 WHERE id = $1
+                 RETURNING {PAYMENT_COLUMNS}"
+            ))
+            .bind(record.id)
+            .bind(PaymentStatus::Completed)
+            .bind(&res.biller_reference)
+            .bind(source)
+            .bind(now)
+            .fetch_one(&mut **tx)
+            .await?;
+
+            Ok((updated, None))
+        }
+        BillerOutcome::Refused => {
+            deps.wallet
+                .release_hold(
+                    tx,
+                    record.customer_account_id,
+                    record.total_amount,
+                    record.id,
+                )
+                .await?;
+
+            let reason = res
+                .message
+                .clone()
+                .or_else(|| res.response_code.clone())
+                .unwrap_or_else(|| "biller refused payment".into());
+
+            let updated = sqlx::query_as::<_, PaymentRecord>(&format!(
+                "UPDATE payments
+                 SET status = $2, failure_reason = $3,
+                     biller_reference = COALESCE($4, biller_reference),
+                     biller_response_code = $5, resolved_by = $6,
+                     next_requery_at = NULL,
+                     failed_at = $7, refunded_at = $7, updated_at = $7
+                 WHERE id = $1
+                 RETURNING {PAYMENT_COLUMNS}"
+            ))
+            .bind(record.id)
+            .bind(PaymentStatus::Refunded)
+            .bind(&reason)
+            .bind(&res.biller_reference)
+            .bind(&res.response_code)
+            .bind(source)
+            .bind(now)
+            .fetch_one(&mut **tx)
+            .await?;
+
+            Ok((updated, Some(reason)))
+        }
+        BillerOutcome::Pending => Ok((record.clone(), None)),
+    }
+}
+
 /// FR-14: Process an async TopUpNet callback. Duplicates on an already-resolved
 /// payment are ignored and logged (`duplicate: true`).
 pub async fn handle_topupnet_callback(
-    _db: &PgPool,
-    _payload: &Value,
-    _deps: &PaymentDeps<'_>,
+    db: &PgPool,
+    payload: &Value,
+    deps: &PaymentDeps<'_>,
 ) -> AppResult<CallbackOutcome> {
-    todo!("Track 3: TDD FR-14 callback")
+    let biller_result =
+        crate::biller_integration::topupnet::parse_callback(payload).map_err(|err| match err {
+            BillerError::BadResponse(msg) => AppError::BadRequest(msg),
+            other => AppError::Internal(other.to_string()),
+        })?;
+
+    let now = deps.clock.now();
+    let mut tx = db.begin().await?;
+
+    let record = sqlx::query_as::<_, PaymentRecord>(&format!(
+        "SELECT {PAYMENT_COLUMNS} FROM payments WHERE reference = $1 FOR UPDATE"
+    ))
+    .bind(&biller_result.payment_reference)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        AppError::NotFound(format!(
+            "payment {} not found",
+            biller_result.payment_reference
+        ))
+    })?;
+
+    if !matches!(
+        record.status,
+        PaymentStatus::SentToBiller | PaymentStatus::Unknown
+    ) {
+        tracing::info!(
+            reference = %record.reference,
+            status = ?record.status,
+            "ignoring duplicate TopUpNet callback for already-resolved payment"
+        );
+        tx.commit().await?;
+        return Ok(CallbackOutcome {
+            payment: record,
+            duplicate: true,
+        });
+    }
+
+    let (updated, reason) = settle_payment(
+        &mut tx,
+        &record,
+        &biller_result,
+        ResolutionSource::Callback,
+        deps,
+        now,
+    )
+    .await?;
+
+    tx.commit().await?;
+    publish_event(deps.events, &updated, reason, now).await;
+
+    Ok(CallbackOutcome {
+        payment: updated,
+        duplicate: false,
+    })
 }
 
 /// FR-13: Re-query all `Unknown` payments where `next_requery_at <= clock.now()`.
 pub async fn requery_due_payments(
-    _db: &PgPool,
-    _deps: &PaymentDeps<'_>,
+    db: &PgPool,
+    deps: &PaymentDeps<'_>,
 ) -> AppResult<Vec<PaymentRecord>> {
-    todo!("Track 3: TDD FR-13 requery")
+    let now = deps.clock.now();
+
+    let due = sqlx::query_as::<_, PaymentRecord>(&format!(
+        "SELECT {PAYMENT_COLUMNS} FROM payments
+         WHERE status = 'UNKNOWN'
+           AND next_requery_at IS NOT NULL
+           AND next_requery_at <= $1
+         ORDER BY next_requery_at ASC"
+    ))
+    .bind(now)
+    .fetch_all(db)
+    .await?;
+
+    let mut results = Vec::with_capacity(due.len());
+
+    for payment in due {
+        let query_res = deps.biller.query_status(&payment.reference).await;
+
+        let mut tx = db.begin().await?;
+        let current = sqlx::query_as::<_, PaymentRecord>(&format!(
+            "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(payment.id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if current.status != PaymentStatus::Unknown {
+            tx.commit().await?;
+            continue;
+        }
+
+        match query_res {
+            Ok(res) if matches!(res.outcome, BillerOutcome::Success | BillerOutcome::Refused) => {
+                let (updated, reason) = settle_payment(
+                    &mut tx,
+                    &current,
+                    &res,
+                    ResolutionSource::Requery,
+                    deps,
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                publish_event(deps.events, &updated, reason, now).await;
+                results.push(updated);
+            }
+            _ => {
+                let next_retry = current.retry_count + 1;
+                let next_at = next_requery_at(next_retry, now);
+                let updated = sqlx::query_as::<_, PaymentRecord>(&format!(
+                    "UPDATE payments
+                     SET retry_count = $2, next_requery_at = $3, updated_at = $4
+                     WHERE id = $1
+                     RETURNING {PAYMENT_COLUMNS}"
+                ))
+                .bind(current.id)
+                .bind(next_retry)
+                .bind(next_at)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                results.push(updated);
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+#[derive(sqlx::FromRow)]
+struct TimelineRow {
+    initiated_at: DateTime<Utc>,
+    funds_held_at: Option<DateTime<Utc>>,
+    sent_to_biller_at: Option<DateTime<Utc>>,
+    unknown_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+    failed_at: Option<DateTime<Utc>>,
+    rejected_at: Option<DateTime<Utc>>,
+    refunded_at: Option<DateTime<Utc>>,
 }
 
 /// FR-20: Fetch a payment by reference with its timeline and ledger entries.
-pub async fn get_payment_by_reference(
-    _db: &PgPool,
-    _reference: &str,
-) -> AppResult<PaymentDetails> {
-    todo!("Track 3: TDD FR-20 get payment")
+pub async fn get_payment_by_reference(db: &PgPool, reference: &str) -> AppResult<PaymentDetails> {
+    let payment = sqlx::query_as::<_, PaymentRecord>(&format!(
+        "SELECT {PAYMENT_COLUMNS} FROM payments WHERE reference = $1"
+    ))
+    .bind(reference)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("payment {reference} not found")))?;
+
+    let row = sqlx::query_as::<_, TimelineRow>(
+        "SELECT initiated_at, funds_held_at, sent_to_biller_at, unknown_at,
+                completed_at, failed_at, rejected_at, refunded_at
+         FROM payments WHERE id = $1",
+    )
+    .bind(payment.id)
+    .fetch_one(db)
+    .await?;
+
+    let mut timeline = vec![(PaymentStatus::Initiated, row.initiated_at)];
+    for (status, ts) in [
+        (PaymentStatus::FundsHeld, row.funds_held_at),
+        (PaymentStatus::SentToBiller, row.sent_to_biller_at),
+        (PaymentStatus::Unknown, row.unknown_at),
+        (PaymentStatus::Completed, row.completed_at),
+        (PaymentStatus::Failed, row.failed_at),
+        (PaymentStatus::Rejected, row.rejected_at),
+        (PaymentStatus::Refunded, row.refunded_at),
+    ] {
+        if let Some(at) = ts {
+            timeline.push((status, at));
+        }
+    }
+    timeline.sort_by_key(|(_, at)| *at);
+
+    let ledger_entries = sqlx::query_as::<_, LedgerEntrySummary>(
+        "SELECT id, type, amount, reference, created_at
+         FROM ledger_entries
+         WHERE payment_id = $1
+         ORDER BY created_at ASC",
+    )
+    .bind(payment.id)
+    .fetch_all(db)
+    .await?;
+
+    Ok(PaymentDetails {
+        payment,
+        timeline,
+        ledger_entries,
+    })
 }
 
 #[cfg(test)]
@@ -1018,7 +1304,10 @@ mod tests {
         let r1 = requery_due_payments(&db, &deps).await.unwrap();
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].retry_count, 1);
-        assert_eq!(r1[0].next_requery_at, Some(clock.now() + Duration::minutes(5)));
+        assert_eq!(
+            r1[0].next_requery_at,
+            Some(clock.now() + Duration::minutes(5))
+        );
 
         // +5 min -> retry 2, next at +15 min
         clock.advance(Duration::minutes(5));
@@ -1120,9 +1409,13 @@ mod tests {
             clock: &clock,
         };
 
-        let payment = execute_payment(&db, sample_input(service_id, "get-key", dec!(100.00)), &deps)
-            .await
-            .unwrap();
+        let payment = execute_payment(
+            &db,
+            sample_input(service_id, "get-key", dec!(100.00)),
+            &deps,
+        )
+        .await
+        .unwrap();
 
         let details = get_payment_by_reference(&db, &payment.reference)
             .await
