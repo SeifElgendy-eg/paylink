@@ -1,6 +1,6 @@
 # PayLink Phase 2 — Team Dashboard
 
-**Deadline:** Friday 18 December 2026 · **Reviewer:** Shade · **Rules for AI + humans:** [`AGENTS.md`](AGENTS.md)
+**Deadline:** Friday 18 December 2026 · **Reviewer:** Seif Eldin Elgendy · **Rules for AI + humans:** [`AGENTS.md`](AGENTS.md)
 
 **Live progress is automatic:** GitHub → Actions → **Progress** (rebuilt from
 the 4 track files on every merge), or run `python3 scripts/progress_report.py`.
