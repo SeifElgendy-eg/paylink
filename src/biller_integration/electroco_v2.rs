@@ -27,11 +27,20 @@ pub struct ElectroCoV2 {
 
 impl ElectroCoV2 {
     pub fn new(base_url: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self::with_timeout(base_url, secret, BILLER_TIMEOUT)
+    }
+
+    /// Like `new` with another timeout (tests use a short one).
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        secret: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             secret: secret.into(),
             http: reqwest::Client::builder()
-                .timeout(BILLER_TIMEOUT)
+                .timeout(timeout)
                 .build()
                 .expect("HTTP client"),
         }
@@ -94,7 +103,14 @@ fn unexpected(http_status: u16, body: &Value) -> BillerError {
 
 /// EGP -> whole piasters. Refuses an amount with a fraction of a piaster.
 pub fn to_piasters(amount: Money) -> Result<i64, BillerError> {
-    let piasters = amount * Decimal::ONE_HUNDRED;
+    if amount <= Decimal::ZERO {
+        return Err(BillerError::BadResponse(format!(
+            "{amount} EGP: amount must be greater than zero"
+        )));
+    }
+    let piasters = amount
+        .checked_mul(Decimal::ONE_HUNDRED)
+        .ok_or_else(|| BillerError::BadResponse(format!("{amount} EGP is out of range")))?;
     if !piasters.fract().is_zero() {
         // BadResponse is the closest variant: the request can't be expressed in v2.
         return Err(BillerError::BadResponse(format!(
@@ -120,18 +136,25 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// The catalog's `meter_number` (v1 name); an error instead of sending null.
+fn meter_number(fields: &Value) -> Result<&str, BillerError> {
+    fields["meter_number"]
+        .as_str()
+        .ok_or_else(|| BillerError::BadResponse("meter_number is missing or not text".into()))
+}
+
 /// v2 pay body from PayLink's request (catalog fields keep their v1 names).
 pub fn pay_body(request: &PaymentRequest) -> Result<Value, BillerError> {
     Ok(json!({
         "paymentRef": request.reference,
-        "meterId": request.fields["meter_number"],
+        "meterId": meter_number(&request.fields)?,
         "amountPiasters": to_piasters(request.bill_amount)?,
     }))
 }
 
 /// v2 inquiry body from the customer's catalog fields.
-pub fn inquiry_body(fields: &Value) -> Value {
-    json!({ "meterId": fields["meter_number"] })
+pub fn inquiry_body(fields: &Value) -> Result<Value, BillerError> {
+    Ok(json!({ "meterId": meter_number(fields)? }))
 }
 
 fn text(body: &Value, key: &str) -> Option<String> {
@@ -181,7 +204,7 @@ pub fn parse_quote(http_status: u16, body: &Value) -> Result<BillQuote, BillerEr
 #[async_trait]
 impl BillerAdapter for ElectroCoV2 {
     async fn inquire(&self, fields: &Value) -> Result<BillQuote, BillerError> {
-        let (status, body) = self.post("/v2/inquiry", &inquiry_body(fields)).await?;
+        let (status, body) = self.post("/v2/inquiry", &inquiry_body(fields)?).await?;
         parse_quote(status, &body)
     }
 
