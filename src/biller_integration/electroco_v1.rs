@@ -2,17 +2,20 @@
 //! Contract: docs/contracts/mock-billers.md § "ElectroCo v1".
 
 use async_trait::async_trait;
-use serde_json::Value;
+use reqwest::header::CONTENT_TYPE;
+use serde_json::{Value, json};
+use std::str::FromStr;
 use std::time::Duration;
 
-use super::{BillQuote, BillerAdapter, BillerError, BillerResult, PaymentRequest};
+use super::{BillQuote, BillerAdapter, BillerError, BillerOutcome, BillerResult, PaymentRequest};
+use crate::shared::money::Money;
 
 /// No answer within 10 s -> `BillerError::Timeout` -> payment becomes Unknown.
 const BILLER_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct ElectroCoV1 {
-    _base_url: String,
-    _http: reqwest::Client,
+    base_url: String,
+    http: reqwest::Client,
 }
 
 impl ElectroCoV1 {
@@ -22,8 +25,8 @@ impl ElectroCoV1 {
 
     pub fn with_timeout(base_url: impl Into<String>, timeout: Duration) -> Self {
         Self {
-            _base_url: base_url.into(),
-            _http: reqwest::Client::builder()
+            base_url: base_url.into(),
+            http: reqwest::Client::builder()
                 .timeout(timeout)
                 .build()
                 .expect("HTTP client"),
@@ -35,40 +38,135 @@ impl ElectroCoV1 {
             std::env::var("ELECTROCO_URL").unwrap_or_else(|_| "http://localhost:9001".into());
         Self::new(base_url)
     }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), BillerError> {
+        let request = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string().into_bytes());
+        send(request).await
+    }
+
+    async fn get(&self, path: &str) -> Result<(u16, Value), BillerError> {
+        let request = self.http.get(format!("{}{path}", self.base_url));
+        send(request).await
+    }
 }
 
-pub fn inquiry_body(_fields: &Value) -> Result<Value, BillerError> {
-    todo!("Track 3: TDD this")
+async fn send(request: reqwest::RequestBuilder) -> Result<(u16, Value), BillerError> {
+    let response = request.send().await.map_err(transport_error)?;
+    let status = response.status().as_u16();
+    let bytes = response.bytes().await.map_err(transport_error)?;
+    Ok((
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    ))
 }
 
-pub fn pay_body(_request: &PaymentRequest) -> Result<Value, BillerError> {
-    todo!("Track 3: TDD this")
+fn transport_error(e: reqwest::Error) -> BillerError {
+    if e.is_timeout() {
+        BillerError::Timeout
+    } else {
+        BillerError::Unreachable(e.to_string())
+    }
 }
 
-pub fn parse_quote(_http_status: u16, _body: &Value) -> Result<BillQuote, BillerError> {
-    todo!("Track 3: TDD this")
+fn unexpected(http_status: u16, body: &Value) -> BillerError {
+    if http_status >= 500 {
+        BillerError::Unreachable(format!("ElectroCo answered HTTP {http_status}"))
+    } else {
+        BillerError::BadResponse(format!("ElectroCo HTTP {http_status}: {body}"))
+    }
+}
+
+fn text(body: &Value, key: &str) -> Option<String> {
+    body[key].as_str().map(str::to_owned)
+}
+
+fn meter_number(fields: &Value) -> Result<&str, BillerError> {
+    fields["meter_number"]
+        .as_str()
+        .ok_or_else(|| BillerError::BadResponse("meter_number is missing or not text".into()))
+}
+
+pub fn inquiry_body(fields: &Value) -> Result<Value, BillerError> {
+    Ok(json!({ "meter_number": meter_number(fields)? }))
+}
+
+pub fn pay_body(request: &PaymentRequest) -> Result<Value, BillerError> {
+    Ok(json!({
+        "reference": request.reference,
+        "meter_number": meter_number(&request.fields)?,
+        "amount": request.bill_amount.to_string(),
+    }))
+}
+
+pub fn parse_quote(http_status: u16, body: &Value) -> Result<BillQuote, BillerError> {
+    match (http_status, body["amount_due"].as_str()) {
+        (200, Some(amount_str)) => {
+            let bill_amount = Money::from_str(amount_str).map_err(|_| {
+                BillerError::BadResponse(format!("invalid amount_due: {amount_str}"))
+            })?;
+            Ok(BillQuote {
+                bill_amount,
+                customer_name: text(body, "customer_name"),
+            })
+        }
+        (422, _) => Err(BillerError::BadResponse(format!(
+            "{} {}",
+            text(body, "error_code").unwrap_or_default(),
+            text(body, "message").unwrap_or_default()
+        ))),
+        _ => Err(unexpected(http_status, body)),
+    }
 }
 
 pub fn parse_result(
-    _payment_reference: &str,
-    _http_status: u16,
-    _body: &Value,
+    payment_reference: &str,
+    http_status: u16,
+    body: &Value,
 ) -> Result<BillerResult, BillerError> {
-    todo!("Track 3: TDD this")
+    let result = |outcome, response_code, message| BillerResult {
+        payment_reference: payment_reference.to_owned(),
+        biller_reference: text(body, "electroco_ref"),
+        outcome,
+        response_code,
+        message,
+    };
+    match (http_status, body["status"].as_str()) {
+        (200, Some("PAID")) => Ok(result(BillerOutcome::Success, None, None)),
+        (200 | 422, Some("REFUSED")) => Ok(result(
+            BillerOutcome::Refused,
+            text(body, "error_code"),
+            text(body, "message"),
+        )),
+        (404, Some("NOT_FOUND")) => Ok(result(
+            BillerOutcome::Refused,
+            Some("NOT_FOUND".into()),
+            Some("ElectroCo has no such payment".into()),
+        )),
+        _ => Err(unexpected(http_status, body)),
+    }
 }
 
 #[async_trait]
 impl BillerAdapter for ElectroCoV1 {
-    async fn inquire(&self, _fields: &Value) -> Result<BillQuote, BillerError> {
-        todo!("Track 3: TDD this")
+    async fn inquire(&self, fields: &Value) -> Result<BillQuote, BillerError> {
+        let (status, body) = self.post("/v1/inquiry", &inquiry_body(fields)?).await?;
+        parse_quote(status, &body)
     }
 
-    async fn pay(&self, _request: &PaymentRequest) -> Result<BillerResult, BillerError> {
-        todo!("Track 3: TDD this")
+    async fn pay(&self, request: &PaymentRequest) -> Result<BillerResult, BillerError> {
+        let (status, body) = self.post("/v1/pay", &pay_body(request)?).await?;
+        parse_result(&request.reference, status, &body)
     }
 
-    async fn query_status(&self, _payment_reference: &str) -> Result<BillerResult, BillerError> {
-        todo!("Track 3: TDD this")
+    async fn query_status(&self, payment_reference: &str) -> Result<BillerResult, BillerError> {
+        let (status, body) = self
+            .get(&format!("/v1/payments/{payment_reference}"))
+            .await?;
+        parse_result(payment_reference, status, &body)
     }
 }
 
