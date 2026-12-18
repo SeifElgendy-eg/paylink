@@ -74,11 +74,17 @@ pub trait BillerAdapter: Send + Sync {
 pub struct BillerFactory;
 
 impl BillerFactory {
-    pub fn for_key(_adapter_key: &str) -> Option<Arc<dyn BillerAdapter>> {
-        todo!("Track 3: match adapter_key => adapter")
+    pub fn for_key(adapter_key: &str) -> Option<Arc<dyn BillerAdapter>> {
+        match adapter_key {
+            "electroco_v1" => Some(Arc::new(electroco_v1::ElectroCoV1::from_env())),
+            "electroco_v2" => electroco_v2::ElectroCoV2::from_env()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn BillerAdapter>),
+            "aquaco" => Some(Arc::new(aquaco::AquaCo::from_env())),
+            "topupnet" => Some(Arc::new(topupnet::TopUpNet::from_env())),
+            _ => None,
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::BillerFactory;
