@@ -30,3 +30,36 @@ pub struct BillerServiceInfo {
 pub async fn find_service(_db: &PgPool, _service_id: Uuid) -> AppResult<Option<BillerServiceInfo>> {
     todo!("Track 2: join biller_services + billers")
 }
+
+/// `GET /billers` row: an active biller and its active services (FR-7).
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BillerListing {
+    pub id: Uuid,
+    pub name: String,
+    pub code: String,
+    pub services: Vec<ServiceListing>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ServiceListing {
+    pub id: Uuid,
+    pub name: String,
+    #[schema(value_type = Object)]
+    pub required_fields: Value,
+    #[schema(value_type = String)]
+    pub min_amount: Money,
+    #[schema(value_type = String)]
+    pub max_amount: Money,
+}
+
+/// Active billers with their active services, by name.
+pub async fn list_billers(_db: &PgPool) -> AppResult<Vec<BillerListing>> {
+    todo!()
+}
+
+/// Demo catalog (`seed/demo_catalog.sql`): ElectroCo, AquaCo, TopUpNet,
+/// NetCo with their services and fee rules. Safe to run on every start.
+/// Not a migration, so tests that create their own billers don't clash.
+pub async fn seed_demo(_db: &PgPool) -> AppResult<()> {
+    todo!()
+}

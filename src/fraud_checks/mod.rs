@@ -11,10 +11,13 @@
 
 pub mod routes;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::accounts_wallet::VerificationLevel;
+use crate::shared::error::{AppError, AppResult};
 use crate::shared::money::Money;
 
 /// Everything the fraud rules look at.
@@ -75,5 +78,283 @@ pub trait FraudChecker: Send + Sync {
 impl FraudChecker for FraudRuleChain {
     fn check(&self, ctx: &FraudContext) -> Result<(), Rejection> {
         self.run(ctx)
+    }
+}
+
+/// Rule 1: a blocked account can't pay until its block ends.
+pub struct BlockedAccountRule;
+
+/// Rule 2 (FR-19): more than `max_count` payments in the window → reject and
+/// block the account for `block_minutes`. The caller counts the window.
+pub struct VelocityRule {
+    pub max_count: u32,
+    pub block_minutes: i64,
+}
+
+/// Rule 3 (FR-18): one payment must be between `min` and `max`.
+pub struct SinglePaymentLimitRule {
+    pub min: Money,
+    pub max: Money,
+}
+
+/// Rule 4 (FR-18): today's total (Cairo day) plus this payment must stay
+/// within the limit for the customer's verification level.
+pub struct DailyLimitRule {
+    pub basic: Money,
+    pub verified: Money,
+}
+
+impl FraudRule for BlockedAccountRule {
+    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
+        todo!()
+    }
+}
+
+impl FraudRule for VelocityRule {
+    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
+        let _ = Duration::zero();
+        todo!()
+    }
+}
+
+impl FraudRule for SinglePaymentLimitRule {
+    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
+        todo!()
+    }
+}
+
+impl FraudRule for DailyLimitRule {
+    fn check(&self, _ctx: &FraudContext) -> Result<(), Rejection> {
+        todo!()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FraudRuleType {
+    BlockedAccount,
+    Velocity,
+    SinglePaymentLimit,
+    DailyLimit,
+}
+
+/// One `fraud_rules` row (admin-editable, FR-24).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct FraudRuleConfig {
+    pub rule_type: FraudRuleType,
+    pub chain_order: i16,
+    pub is_enabled: bool,
+    pub min_amount: Option<Money>,
+    pub max_amount: Option<Money>,
+    pub basic_daily_limit: Option<Money>,
+    pub verified_daily_limit: Option<Money>,
+    pub max_count: Option<i16>,
+    pub window_seconds: Option<i32>,
+    pub block_minutes: Option<i32>,
+}
+
+impl FraudRuleChain {
+    /// Build the chain from stored rows: enabled ones only, in `chain_order`.
+    /// A row missing a value its rule needs is a configuration error.
+    pub fn from_configs(_configs: Vec<FraudRuleConfig>) -> AppResult<Self> {
+        let _ = AppError::Unauthorized;
+        todo!()
+    }
+
+    /// Read `fraud_rules` now, so an admin's change applies to the next
+    /// payment without a restart (FR-24).
+    pub async fn load(_db: &PgPool) -> AppResult<Self> {
+        todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::money::dec;
+    use chrono::TimeZone;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap()
+    }
+
+    fn ctx() -> FraudContext {
+        FraudContext {
+            account_id: Uuid::nil(),
+            verification_level: VerificationLevel::Basic,
+            is_blocked: false,
+            blocked_until: None,
+            amount: dec!(100.00),
+            payments_in_window: 0,
+            paid_today: dec!(0),
+            now: now(),
+        }
+    }
+
+    #[test]
+    fn blocked_account_is_rejected_until_the_block_ends() {
+        let blocked = FraudContext {
+            is_blocked: true,
+            blocked_until: None,
+            ..ctx()
+        };
+        assert!(BlockedAccountRule.check(&blocked).is_err());
+
+        let still_blocked = FraudContext {
+            is_blocked: true,
+            blocked_until: Some(now() + Duration::minutes(5)),
+            ..ctx()
+        };
+        assert!(BlockedAccountRule.check(&still_blocked).is_err());
+
+        let block_over = FraudContext {
+            is_blocked: true,
+            blocked_until: Some(now() - Duration::seconds(1)),
+            ..ctx()
+        };
+        assert!(BlockedAccountRule.check(&block_over).is_ok());
+        assert!(BlockedAccountRule.check(&ctx()).is_ok());
+    }
+
+    #[test]
+    fn sixth_payment_in_the_window_is_rejected_and_blocks_10_minutes() {
+        let rule = VelocityRule {
+            max_count: 5,
+            block_minutes: 10,
+        };
+        // 4 already made: this is the 5th -> fine
+        assert!(
+            rule.check(&FraudContext {
+                payments_in_window: 4,
+                ..ctx()
+            })
+            .is_ok()
+        );
+        // 5 already made: this is the 6th -> "more than 5"
+        let rejection = rule
+            .check(&FraudContext {
+                payments_in_window: 5,
+                ..ctx()
+            })
+            .unwrap_err();
+        assert_eq!(rejection.block_until, Some(now() + Duration::minutes(10)));
+        assert!(!rejection.reason.is_empty());
+    }
+
+    #[test]
+    fn single_payment_must_be_between_5_and_10000() {
+        let rule = SinglePaymentLimitRule {
+            min: dec!(5.00),
+            max: dec!(10000.00),
+        };
+        for ok in [dec!(5.00), dec!(10000.00)] {
+            assert!(
+                rule.check(&FraudContext {
+                    amount: ok,
+                    ..ctx()
+                })
+                .is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [dec!(4.99), dec!(10000.01)] {
+            assert!(
+                rule.check(&FraudContext {
+                    amount: bad,
+                    ..ctx()
+                })
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn daily_limit_depends_on_verification_level() {
+        let rule = DailyLimitRule {
+            basic: dec!(5000.00),
+            verified: dec!(30000.00),
+        };
+        let at_limit = FraudContext {
+            paid_today: dec!(4900.00),
+            amount: dec!(100.00),
+            ..ctx()
+        };
+        assert!(
+            rule.check(&at_limit).is_ok(),
+            "exactly at the limit is allowed"
+        );
+
+        let over = FraudContext {
+            paid_today: dec!(4900.00),
+            amount: dec!(100.01),
+            ..ctx()
+        };
+        assert!(rule.check(&over).is_err());
+
+        let verified = FraudContext {
+            verification_level: VerificationLevel::Verified,
+            ..over
+        };
+        assert!(rule.check(&verified).is_ok());
+    }
+
+    fn config(rule_type: FraudRuleType, chain_order: i16) -> FraudRuleConfig {
+        FraudRuleConfig {
+            rule_type,
+            chain_order,
+            is_enabled: true,
+            min_amount: Some(dec!(5.00)),
+            max_amount: Some(dec!(10000.00)),
+            basic_daily_limit: Some(dec!(5000.00)),
+            verified_daily_limit: Some(dec!(30000.00)),
+            max_count: Some(5),
+            window_seconds: Some(60),
+            block_minutes: Some(10),
+        }
+    }
+
+    #[test]
+    fn chain_stops_at_the_first_rejection_in_chain_order() {
+        // Blocked AND over the single limit: the blocked rule (order 1) answers.
+        let chain = FraudRuleChain::from_configs(vec![
+            config(FraudRuleType::SinglePaymentLimit, 3),
+            config(FraudRuleType::BlockedAccount, 1),
+        ])
+        .unwrap();
+        let both = FraudContext {
+            is_blocked: true,
+            amount: dec!(20000.00),
+            ..ctx()
+        };
+        assert_eq!(chain.run(&both).unwrap_err().rule, "BLOCKED_ACCOUNT");
+        assert!(chain.run(&ctx()).is_ok());
+    }
+
+    #[test]
+    fn disabled_rules_are_skipped() {
+        let chain = FraudRuleChain::from_configs(vec![FraudRuleConfig {
+            is_enabled: false,
+            ..config(FraudRuleType::SinglePaymentLimit, 1)
+        }])
+        .unwrap();
+        assert!(
+            chain
+                .run(&FraudContext {
+                    amount: dec!(20000.00),
+                    ..ctx()
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_rule_missing_its_limits_is_a_configuration_error() {
+        let broken = FraudRuleConfig {
+            max_amount: None,
+            ..config(FraudRuleType::SinglePaymentLimit, 1)
+        };
+        assert!(FraudRuleChain::from_configs(vec![broken]).is_err());
     }
 }
