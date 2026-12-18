@@ -9,6 +9,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::biller_integration::{BillerAdapter, BillerError};
+use sha2::{Digest, Sha256};
 use crate::fees_commissions::FeeService;
 use crate::shared::error::{AppError, AppResult};
 use crate::shared::money::Money;
@@ -57,11 +58,18 @@ pub async fn inquire_payment(
 /// FR-10: 64-char lowercase hex SHA-256 of the payment request fields.
 /// Stored in `payments.request_hash` to detect same Idempotency-Key + different body (409).
 pub fn compute_request_hash(
-    _biller_service_id: Uuid,
-    _bill_amount: Money,
-    _biller_input_data: &Value,
+    biller_service_id: Uuid,
+    bill_amount: Money,
+    biller_input_data: &Value,
 ) -> String {
-    todo!("Track 3: TDD FR-10 request hash")
+    let canonical = serde_json::json!({
+        "biller_service_id": biller_service_id,
+        "bill_amount": bill_amount.normalize().to_string(),
+        "biller_input_data": biller_input_data,
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string().as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// FR-13: Unknown payment re-query backoff schedule:
@@ -69,8 +77,14 @@ pub fn compute_request_hash(
 /// - retry 1 -> +5 min
 /// - retry 2 -> +15 min
 /// - retry >= 3 -> None (wait for nightly reconciliation)
-pub fn next_requery_at(_retry_count: i16, _now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    todo!("Track 3: TDD FR-13 requery schedule")
+pub fn next_requery_at(retry_count: i16, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let delay_mins = match retry_count {
+        0 => 1,
+        1 => 5,
+        2 => 15,
+        _ => return None,
+    };
+    Some(now + chrono::Duration::minutes(delay_mins))
 }
 
 
