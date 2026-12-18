@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::audit::{self, ActorType, AuditEntry};
 use crate::payment_processing::PaymentStatus;
-use crate::shared::clock::Clock;
-use crate::shared::error::AppResult;
+use crate::shared::clock::{Clock, cairo_day_bounds};
+use crate::shared::error::{AppError, AppResult};
 use crate::shared::money::Money;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,36 +102,278 @@ pub struct Report {
     pub discrepancies: Vec<Discrepancy>,
 }
 
+const HEADER: &str = "reference,amount,status,settled_at";
+const MISSING: &str = "MISSING";
+
 /// Parses `reference,amount,status,settled_at` CSV. Errors name the line.
-pub fn parse_settlement(_csv: &str) -> Result<Vec<SettlementRecord>, String> {
-    todo!()
+// shortcut: plain comma split, no quoted fields; fine for the contract's format.
+pub fn parse_settlement(csv: &str) -> Result<Vec<SettlementRecord>, String> {
+    let mut lines = csv
+        .lines()
+        .map(str::trim)
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty());
+    match lines.next() {
+        Some((_, header)) if header == HEADER => {}
+        _ => return Err(format!("line 1: header must be `{HEADER}`")),
+    }
+    lines
+        .map(|(index, line)| {
+            let n = index + 1;
+            let [reference, amount, status, settled_at] = line
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| format!("line {n}: expected 4 columns"))?;
+            Ok(SettlementRecord {
+                reference: reference.to_owned(),
+                amount: amount
+                    .parse()
+                    .map_err(|_| format!("line {n}: bad amount `{amount}`"))?,
+                status: match status {
+                    "SETTLED" => SettlementStatus::Settled,
+                    "REVERSED" => SettlementStatus::Reversed,
+                    other => return Err(format!("line {n}: bad status `{other}`")),
+                },
+                settled_at: DateTime::parse_from_rfc3339(settled_at)
+                    .map_err(|_| format!("line {n}: bad settled_at `{settled_at}`"))?
+                    .with_timezone(&Utc),
+            })
+        })
+        .collect()
+}
+
+fn status_name(status: PaymentStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// What PayLink counts as paid to the biller.
+fn paylink_kept(payment: &PaylinkPayment) -> Money {
+    if payment.status == PaymentStatus::Completed {
+        payment.bill_amount
+    } else {
+        Money::ZERO
+    }
 }
 
 /// Compares the file with PayLink's payments (those it names + the ones the
 /// biller should have listed). Pure: no database.
-pub fn reconcile(_records: &[SettlementRecord], _payments: &[PaylinkPayment]) -> Outcome {
-    todo!()
+pub fn reconcile(records: &[SettlementRecord], payments: &[PaylinkPayment]) -> Outcome {
+    use std::collections::{HashMap, HashSet};
+    let by_reference: HashMap<&str, &PaylinkPayment> =
+        payments.iter().map(|p| (p.reference.as_str(), p)).collect();
+    let mut outcome = Outcome {
+        matched: 0,
+        findings: Vec::new(),
+    };
+
+    for record in records {
+        let (biller_kept, biller_status) = match record.status {
+            SettlementStatus::Settled => (record.amount, "SETTLED"),
+            SettlementStatus::Reversed => (Money::ZERO, "REVERSED"),
+        };
+        let Some(payment) = by_reference.get(record.reference.as_str()) else {
+            outcome.findings.push(Finding {
+                payment_id: None,
+                payment_reference: record.reference.clone(),
+                paylink_status: MISSING.into(),
+                biller_status: biller_status.into(),
+                amount_difference: biller_kept,
+            });
+            continue;
+        };
+        let agrees = match (payment.status, record.status) {
+            (PaymentStatus::Completed, SettlementStatus::Settled) => {
+                payment.bill_amount == record.amount
+            }
+            (PaymentStatus::Failed | PaymentStatus::Refunded, SettlementStatus::Reversed) => true,
+            // Unknown always needs a decision; everything else disagrees.
+            _ => false,
+        };
+        if agrees {
+            outcome.matched += 1;
+        } else {
+            outcome.findings.push(Finding {
+                payment_id: Some(payment.id),
+                payment_reference: record.reference.clone(),
+                paylink_status: status_name(payment.status),
+                biller_status: biller_status.into(),
+                amount_difference: biller_kept - paylink_kept(payment),
+            });
+        }
+    }
+
+    let listed: HashSet<&str> = records.iter().map(|r| r.reference.as_str()).collect();
+    for payment in payments {
+        let expected = matches!(
+            payment.status,
+            PaymentStatus::Completed | PaymentStatus::Unknown
+        );
+        if expected && !listed.contains(payment.reference.as_str()) {
+            outcome.findings.push(Finding {
+                payment_id: Some(payment.id),
+                payment_reference: payment.reference.clone(),
+                paylink_status: status_name(payment.status),
+                biller_status: MISSING.into(),
+                amount_difference: -paylink_kept(payment),
+            });
+        }
+    }
+    outcome
 }
 
 /// Runs reconciliation for one settlement file and stores the report.
-pub async fn run(_db: &PgPool, _clock: &dyn Clock, _request: RunRequest) -> AppResult<Report> {
-    todo!()
+pub async fn run(db: &PgPool, clock: &dyn Clock, request: RunRequest) -> AppResult<Report> {
+    let records = parse_settlement(&request.content).map_err(AppError::BadRequest)?;
+    let biller_id: Uuid = sqlx::query_scalar("SELECT id FROM billers WHERE code = $1")
+        .bind(&request.biller_code)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("biller {}", request.biller_code)))?;
+
+    // "That day" is the Cairo day of the settlement date (AGENTS rule 12).
+    let noon = request
+        .settlement_date
+        .and_hms_opt(12, 0, 0)
+        .expect("valid time")
+        .and_utc();
+    let (day_start, day_end) = cairo_day_bounds(noon);
+    let references: Vec<&str> = records.iter().map(|r| r.reference.as_str()).collect();
+    // payments is Track 3's table: read-only here.
+    let payments: Vec<PaylinkPayment> = sqlx::query_as(
+        "SELECT p.id, p.reference, p.status, p.bill_amount
+         FROM payments p JOIN biller_services s ON s.id = p.biller_service_id
+         WHERE p.reference = ANY($1)
+            OR (s.biller_id = $2 AND (
+                   (p.status = $3 AND p.completed_at >= $5 AND p.completed_at < $6)
+                OR (p.status = $4 AND p.unknown_at < $6)))
+         ORDER BY p.reference",
+    )
+    .bind(&references)
+    .bind(biller_id)
+    .bind(PaymentStatus::Completed)
+    .bind(PaymentStatus::Unknown)
+    .bind(day_start)
+    .bind(day_end)
+    .fetch_all(db)
+    .await?;
+
+    let outcome = reconcile(&records, &payments);
+    // TODO(Track 3): for UNKNOWN findings, call Payment Processing's public
+    // resolve API (Unknown -> Completed when SETTLED, Unknown -> Failed when
+    // MISSING, resolved_by = RECONCILIATION) once it exists. Until then they
+    // stay as discrepancies; this module never writes payments.status.
+
+    let mut tx = db.begin().await?;
+    let mut report: Report = sqlx::query_as(
+        "INSERT INTO reconciliation_reports
+             (biller_id, settlement_date, source_file, total_matched, total_discrepancies, generated_at)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+    )
+    .bind(biller_id)
+    .bind(request.settlement_date)
+    .bind(&request.source_file)
+    .bind(outcome.matched)
+    .bind(outcome.findings.len() as i32)
+    .bind(clock.now())
+    .fetch_one(&mut *tx)
+    .await?;
+    for finding in outcome.findings {
+        let discrepancy: Discrepancy = sqlx::query_as(
+            "INSERT INTO reconciliation_discrepancies
+                 (report_id, payment_id, payment_reference, paylink_status, biller_status, amount_difference)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+        )
+        .bind(report.id)
+        .bind(finding.payment_id)
+        .bind(&finding.payment_reference)
+        .bind(&finding.paylink_status)
+        .bind(&finding.biller_status)
+        .bind(finding.amount_difference)
+        .fetch_one(&mut *tx)
+        .await?;
+        report.discrepancies.push(discrepancy);
+    }
+    tx.commit().await?;
+    Ok(report)
 }
 
-/// Newest reports first, with their discrepancies.
-pub async fn list_reports(_db: &PgPool) -> AppResult<Vec<Report>> {
-    todo!()
+/// Newest reports first (last 50), with their discrepancies.
+pub async fn list_reports(db: &PgPool) -> AppResult<Vec<Report>> {
+    let mut reports: Vec<Report> = sqlx::query_as(
+        "SELECT * FROM reconciliation_reports ORDER BY generated_at DESC, id LIMIT 50",
+    )
+    .fetch_all(db)
+    .await?;
+    let ids: Vec<Uuid> = reports.iter().map(|r| r.id).collect();
+    let discrepancies: Vec<Discrepancy> = sqlx::query_as(
+        "SELECT * FROM reconciliation_discrepancies WHERE report_id = ANY($1) ORDER BY payment_reference",
+    )
+    .bind(&ids)
+    .fetch_all(db)
+    .await?;
+    for d in discrepancies {
+        if let Some(report) = reports.iter_mut().find(|r| r.id == d.report_id) {
+            report.discrepancies.push(d);
+        }
+    }
+    Ok(reports)
 }
 
 /// Support marks a discrepancy as handled; audited in the same transaction.
 pub async fn resolve(
-    _db: &PgPool,
-    _clock: &dyn Clock,
-    _discrepancy_id: Uuid,
-    _actor_account_id: Uuid,
-    _reason: &str,
+    db: &PgPool,
+    clock: &dyn Clock,
+    discrepancy_id: Uuid,
+    actor_account_id: Uuid,
+    reason: &str,
 ) -> AppResult<Discrepancy> {
-    todo!()
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(AppError::BadRequest("a reason is required".into()));
+    }
+    let mut tx = db.begin().await?;
+    let resolved: Option<Discrepancy> = sqlx::query_as(
+        "UPDATE reconciliation_discrepancies
+         SET resolved = true, resolved_by_account_id = $2, resolved_at = $3
+         WHERE id = $1 AND NOT resolved RETURNING *",
+    )
+    .bind(discrepancy_id)
+    .bind(actor_account_id)
+    .bind(clock.now())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(discrepancy) = resolved else {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM reconciliation_discrepancies WHERE id = $1)",
+        )
+        .bind(discrepancy_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        return Err(if exists {
+            AppError::Conflict("discrepancy already resolved".into())
+        } else {
+            AppError::NotFound("discrepancy".into())
+        });
+    };
+    audit::record(
+        &mut tx,
+        AuditEntry {
+            actor_account_id: Some(actor_account_id),
+            actor_type: ActorType::User,
+            action: "RECONCILIATION_DISCREPANCY_RESOLVED".into(),
+            entity_type: "reconciliation_discrepancy".into(),
+            entity_id: discrepancy_id,
+            reason: reason.into(),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(discrepancy)
 }
 
 #[cfg(test)]
