@@ -328,3 +328,38 @@ async fn new_rows_are_due_for_retry_before_the_first_send(pool: PgPool) {
             .unwrap();
     assert_eq!(next, vec![None, None]);
 }
+
+// An event for an account or payment this database doesn't have can never
+// succeed: log it and move on (Ok), instead of making the consumer wait
+// 2 + 4 + 8 s on retries that can't help.
+#[sqlx::test]
+async fn event_for_a_missing_account_or_payment_is_dropped_not_retried(pool: PgPool) {
+    let sms = FakeSms::default();
+    let notifier = subscriber(&pool, &sms, &FixedClock::at(start_time()));
+
+    let no_account = event(
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        "PAY-GHOST-1",
+        PaymentStatus::Completed,
+    );
+    assert!(
+        notifier.on_event(&no_account).await.is_ok(),
+        "missing account"
+    );
+
+    let customer = insert_customer(&pool, "01066666666").await;
+    let no_payment = event(
+        uuid::Uuid::new_v4(),
+        customer,
+        "PAY-GHOST-2",
+        PaymentStatus::Completed,
+    );
+    assert!(
+        notifier.on_event(&no_payment).await.is_ok(),
+        "missing payment"
+    );
+
+    assert!(rows(&pool).await.is_empty());
+    assert_eq!(sms.attempts(), 0);
+}

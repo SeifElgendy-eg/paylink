@@ -82,21 +82,37 @@ pub struct RabbitMqPublisher {
 /// queued events; an outbox table is the upgrade if that matters.
 const PUBLISH_QUEUE: usize = 10_000;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const RESEND_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl RabbitMqPublisher {
+    /// Declares the notification queue on connect (see `with_queues`).
     pub fn new(amqp_url: impl Into<String>) -> Self {
+        Self::with_queues(
+            amqp_url,
+            vec![crate::notifications::NOTIFICATION_QUEUE.to_owned()],
+        )
+    }
+
+    /// Declares and binds `queues` (durable) every time it connects, so a
+    /// confirmed event always has a queue to land in, even right after a
+    /// broker restart before any consumer is back.
+    pub fn with_queues(amqp_url: impl Into<String>, queues: Vec<String>) -> Self {
         let (queue, events) = tokio::sync::mpsc::channel(PUBLISH_QUEUE);
-        tokio::spawn(send_loop(amqp_url.into(), events));
+        tokio::spawn(send_loop(amqp_url.into(), queues, events));
         Self { queue }
     }
 }
 
-async fn send_loop(url: String, mut events: tokio::sync::mpsc::Receiver<PaymentEvent>) {
+async fn send_loop(
+    url: String,
+    queues: Vec<String>,
+    mut events: tokio::sync::mpsc::Receiver<PaymentEvent>,
+) {
     let mut link = None;
     while let Some(event) = events.recv().await {
         let body = serde_json::to_vec(&event).expect("PaymentEvent serializes");
-        while let Err(e) = send(&url, &mut link, &body).await {
+        while let Err(e) = send(&url, &queues, &mut link, &body).await {
             link = None; // reconnect on the next try
             tracing::warn!(payment_id = %event.payment_id, "payment event not published yet, retrying: {e}");
             tokio::time::sleep(RESEND_AFTER).await;
@@ -107,6 +123,7 @@ async fn send_loop(url: String, mut events: tokio::sync::mpsc::Receiver<PaymentE
 /// Sends one body, connecting first if needed; Ok only once the broker confirms it.
 async fn send(
     url: &str,
+    queues: &[String],
     link: &mut Option<(lapin::Connection, lapin::Channel)>,
     body: &[u8],
 ) -> Result<(), String> {
@@ -120,22 +137,33 @@ async fn send(
             .confirm_select(ConfirmSelectOptions::default())
             .await
             .map_err(|e| e.to_string())?;
+        for queue in queues {
+            bind_queue(&channel, queue, false)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         *link = Some((connection, channel));
     }
     let (_, channel) = link.as_ref().expect("just opened");
-    let confirmation = channel
-        .basic_publish(
-            EXCHANGE.into(),
-            "".into(),
-            BasicPublishOptions::default(),
-            body,
-            lapin::BasicProperties::default()
-                .with_content_type("application/json".into())
-                .with_delivery_mode(2), // persistent
-        )
+    let publish = async {
+        channel
+            .basic_publish(
+                EXCHANGE.into(),
+                "".into(),
+                BasicPublishOptions::default(),
+                body,
+                lapin::BasicProperties::default()
+                    .with_content_type("application/json".into())
+                    .with_delivery_mode(2), // persistent
+            )
+            .await?
+            .await
+    };
+    // A broker that hangs on an open connection must not stall the sender:
+    // give up, reconnect and resend (a duplicate is fine, subscribers dedupe).
+    let confirmation = tokio::time::timeout(CONFIRM_TIMEOUT, publish)
         .await
-        .map_err(|e| e.to_string())?
-        .await
+        .map_err(|_| "no confirm from the broker in time".to_string())?
         .map_err(|e| e.to_string())?;
     if confirmation.is_nack() {
         return Err("broker refused the event".into());

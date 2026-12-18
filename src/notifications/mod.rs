@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::payment_processing::PaymentStatus;
 use crate::shared::clock::Clock;
-use crate::shared::events::{EventSubscriber, PaymentEvent, RETRY_BASE, SubscriberError, consume};
+use crate::shared::events::{EventSubscriber, PaymentEvent, SubscriberError, consume};
 
 /// Retries after the first attempt, before a notification is UNDELIVERED (FR-23).
 pub const MAX_RETRIES: i16 = 3;
@@ -299,17 +299,33 @@ impl NotificationSubscriber {
 #[async_trait]
 impl EventSubscriber for NotificationSubscriber {
     /// A provider outage is not an error (the row is stored and retried).
-    /// A database error is returned so the consumer retries the event; it
+    /// An unknown account or payment is logged and dropped (retrying can't help).
+    /// Any other database error is returned so the consumer retries the event; it
     /// never reaches the payment, which published and moved on (hard case #5).
     async fn on_event(&self, event: &PaymentEvent) -> Result<(), SubscriberError> {
         let Some(message) = message_for(event) else {
             return Ok(());
         };
-        self.notify(event, &message).await.map_err(|e| {
-            tracing::error!(payment_id = %event.payment_id, "could not record notification: {e}");
-            e.into()
-        })
+        match self.notify(event, &message).await {
+            Ok(()) => Ok(()),
+            // No such account / payment here: a retry can't make it appear.
+            Err(e) if is_permanent(&e) => {
+                tracing::warn!(payment_id = %event.payment_id, "dropping event for an unknown account or payment: {e}");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!(payment_id = %event.payment_id, "could not record notification: {e}");
+                Err(e.into())
+            }
+        }
     }
+}
+
+/// The account lookup found nothing, or the payment doesn't exist (foreign key).
+fn is_permanent(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::RowNotFound)
+        || e.as_database_error()
+            .is_some_and(|d| d.is_foreign_key_violation())
 }
 
 /// Queue the notification subscriber reads (bound to the payment-events exchange).
@@ -322,18 +338,20 @@ const CONSUMERS: usize = 8;
 
 /// Production wiring: `CONSUMERS` consumers move payment events from `queue`
 /// into `subscriber` (each reconnecting forever), plus its retry loop.
-/// `auto_delete` is for tests.
+/// `auto_delete` and a short `retry_base` are for tests; production passes
+/// `false` and `shared::events::RETRY_BASE`.
 pub fn spawn_workers(
     subscriber: Arc<NotificationSubscriber>,
     amqp_url: String,
     queue: &str,
     auto_delete: bool,
+    retry_base: std::time::Duration,
 ) {
     for _ in 0..CONSUMERS {
         let (amqp_url, queue, consumer) = (amqp_url.clone(), queue.to_owned(), subscriber.clone());
         tokio::spawn(async move {
             loop {
-                match consume(&amqp_url, &queue, auto_delete, RETRY_BASE, consumer.clone()).await {
+                match consume(&amqp_url, &queue, auto_delete, retry_base, consumer.clone()).await {
                     Ok(()) => tracing::warn!("event consumer stopped; reconnecting"),
                     Err(e) => tracing::error!("event consumer failed: {e}; reconnecting"),
                 }
