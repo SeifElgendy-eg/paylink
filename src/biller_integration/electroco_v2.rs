@@ -202,7 +202,7 @@ impl BillerAdapter for ElectroCoV2 {
 mod tests {
     use super::*;
     use crate::biller_integration::BillerOutcome;
-    use crate::shared::money::dec;
+    use crate::shared::money::{Decimal, dec};
     use axum::body::Bytes;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
@@ -241,6 +241,26 @@ mod tests {
         assert_eq!(from_piasters(5).to_string(), "0.05");
     }
 
+    #[test]
+    fn zero_or_negative_amounts_are_refused() {
+        assert!(to_piasters(dec!(0)).is_err());
+        assert!(to_piasters(dec!(-1.00)).is_err());
+    }
+
+    #[test]
+    fn an_amount_too_big_for_piasters_is_an_error_not_a_panic() {
+        assert!(to_piasters(Decimal::MAX).is_err());
+    }
+
+    #[test]
+    fn missing_meter_number_is_an_error_not_null() {
+        let mut no_meter = request();
+        no_meter.fields = json!({});
+        assert!(pay_body(&no_meter).is_err());
+        assert!(inquiry_body(&json!({})).is_err());
+        assert!(inquiry_body(&json!({"meter_number": 12345678})).is_err());
+    }
+
     // ------------------------------------------------ signature
 
     // Vectors from: printf '<body>' | openssl dgst -sha256 -hmac dev-secret
@@ -269,7 +289,7 @@ mod tests {
     #[test]
     fn inquiry_body_renames_meter_number() {
         assert_eq!(
-            inquiry_body(&json!({"meter_number": "12345678"})),
+            inquiry_body(&json!({"meter_number": "12345678"})).unwrap(),
             json!({"meterId": "12345678"})
         );
     }
@@ -364,6 +384,24 @@ mod tests {
         assert!(matches!(
             adapter.pay(&request()).await,
             Err(BillerError::BadResponse(_))
+        ));
+    }
+
+    // Hard case #2 shape: a biller that never answers -> Timeout (Unknown).
+    #[tokio::test]
+    async fn a_biller_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket); // accept, never reply
+            }
+        });
+        let adapter = ElectroCoV2::with_timeout(url, SECRET, std::time::Duration::from_millis(50));
+        assert!(matches!(
+            adapter.pay(&request()).await,
+            Err(BillerError::Timeout)
         ));
     }
 
