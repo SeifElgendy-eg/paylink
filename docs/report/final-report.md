@@ -331,9 +331,9 @@ Representative corrections:
 
 | Role | Phase 1 | Phase 2 |
 |---|---|---|
-| Requirements and product lead | Mohamed Talaat Sayed (co-lead: Tameer Saeed) | [confirm] |
-| Architecture lead | Marwan Mohammed Hassan | [confirm] |
-| Quality and DevOps lead | [confirm] | Seif Eldin Elgendy |
+| Requirements and product lead | Mohamed Talaat Sayed (co-lead: Tameer Saeed) | Tameer Saeed |
+| Architecture lead | Marwan Mohammed Hassan | Seif Eldin Elgendy |
+| Quality and DevOps lead | Seif Eldin Elgendy | Marwan Mohammed Hassan |
 
 | Workstream | Owner | Responsibilities |
 |---|---|---|
