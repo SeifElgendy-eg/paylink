@@ -12,6 +12,7 @@
 //! state on the payments row (no history table). See docs/design ER note.
 
 pub mod jobs;
+pub mod refunds;
 pub mod routes;
 pub mod service;
 mod state;

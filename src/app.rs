@@ -72,6 +72,10 @@ impl AppState {
     crate::biller_catalog::routes::add_service,
     crate::biller_catalog::routes::edit_service,
     crate::fees_commissions::routes::put_fee_rule,
+    crate::fees_commissions::routes::add_promotion,
+    crate::fees_commissions::routes::get_daily_totals,
+    crate::payment_processing::refunds::post_refund_request,
+    crate::payment_processing::refunds::patch_refund_request,
     crate::fraud_checks::routes::put_fraud_rule,
     crate::payment_processing::routes::inquiry,
     crate::payment_processing::routes::pay,
@@ -94,6 +98,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::fees_commissions::routes::router())
         .merge(crate::fraud_checks::routes::router())
         .merge(crate::payment_processing::routes::router())
+        .merge(crate::payment_processing::refunds::router())
         .merge(crate::biller_integration::routes::router())
         .merge(crate::notifications::routes::router())
         .merge(crate::reconciliation::routes::router())

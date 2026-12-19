@@ -6,11 +6,13 @@
 //! 1.5% min 1.00; internet tiered 2.00 up to 200 / 4.00 above; promotion = 0.00
 //! for one biller between start and end dates; agent commission 40% of fee.
 
+pub mod daily_totals;
 pub mod routes;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -308,6 +310,74 @@ pub async fn set_fee_rule(
     .await?;
     tx.commit().await?;
     Ok(rule)
+}
+
+/// FR-16 input: no fee for `biller_id` from `start_date` (inclusive) to
+/// `end_date` (exclusive).
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct NewPromotion {
+    pub biller_id: Uuid,
+    pub start_date: DateTime<Utc>,
+    pub end_date: DateTime<Utc>,
+}
+
+/// One `promotions` row.
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow, utoipa::ToSchema)]
+pub struct Promotion {
+    pub id: Uuid,
+    pub biller_id: Uuid,
+    pub start_date: DateTime<Utc>,
+    pub end_date: DateTime<Utc>,
+}
+
+/// FR-16: an admin adds a promotion. `DbFeeService::quote` reads `promotions`
+/// on every call, so the next quote for that biller is 0.00 while it runs.
+/// End not after start → 400; unknown biller → 404. Audited in the same
+/// transaction.
+pub async fn create_promotion(
+    db: &PgPool,
+    admin: Uuid,
+    input: NewPromotion,
+) -> AppResult<Promotion> {
+    if input.end_date <= input.start_date {
+        return Err(AppError::BadRequest(
+            "a promotion must end after it starts".into(),
+        ));
+    }
+    let mut tx = db.begin().await?;
+    let biller: Option<Uuid> = sqlx::query_scalar("SELECT id FROM billers WHERE id = $1")
+        .bind(input.biller_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if biller.is_none() {
+        return Err(AppError::NotFound(format!("biller {}", input.biller_id)));
+    }
+    let promotion: Promotion = sqlx::query_as(
+        "INSERT INTO promotions (biller_id, start_date, end_date) VALUES ($1, $2, $3)
+         RETURNING id, biller_id, start_date, end_date",
+    )
+    .bind(input.biller_id)
+    .bind(input.start_date)
+    .bind(input.end_date)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        AuditEntry {
+            actor_account_id: Some(admin),
+            actor_type: ActorType::User,
+            action: "PROMOTION_CREATED".into(),
+            entity_type: "PROMOTION".into(),
+            entity_id: promotion.id,
+            reason: format!(
+                "admin waived fees for biller {} from {} to {}",
+                promotion.biller_id, promotion.start_date, promotion.end_date
+            ),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(promotion)
 }
 
 #[cfg(test)]
