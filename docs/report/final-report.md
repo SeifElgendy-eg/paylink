@@ -367,4 +367,4 @@ Representative corrections:
 | Biller interface contracts | `docs/contracts/mock-billers.md` |
 | API specification | `/api-docs/openapi.json` on a running instance |
 | Load test and rollback evidence | `docs/report/load-test.md`, `docs/report/rollback.md` |
-| Demo video | [link] |
+| Demo video | https://drive.google.com/drive/folders/1XuVIQgUsOtMv5V5BjI0w1-PJO3dyP9_B |
