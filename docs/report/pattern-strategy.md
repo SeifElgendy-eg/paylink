@@ -1,6 +1,6 @@
 # Design Pattern Note: Strategy
 
-**Author:** Seif Eldin Elgendy for Person 2 (Track 2) · **Module:** `src/fees_commissions/`
+**Author:** Tameer Saeed (Track 2) · **Module:** `src/fees_commissions/`
 
 ## 1. Problem
 Every biller service charges a different fee (section 5): electricity and water a fixed 2.50, mobile top-up 1.5% with a 1.00 minimum, internet tiered (2.00 up to 200, 4.00 above), and 0.00 while a promotion runs (FR-16). Admins change these at runtime (FR-24), so the rule can't be hard-coded per biller.
