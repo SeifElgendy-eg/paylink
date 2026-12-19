@@ -171,7 +171,7 @@ And this is how the Phase 2 work was split by track:
 | Track | Member | Main work |
 |---|---|---|
 | 1. Ledger, login, audit, demo page | Mohamed Talaat Sayed | login with JWT, wallet with row locking, idempotency, audit log, demo page, hard case 4 |
-| 2. Catalog, fees, fraud, refunds | [name] | fee strategies, fraud chain, biller catalog, default limits (finished with the lead near the deadline) |
+| 2. Catalog, fees, fraud, refunds | Tameer Saeed | fee strategies, fraud chain, biller catalog, default limits (finished with the lead near the deadline) |
 | 3. Payment engine and adapters | Marwan Mohammed Hassan | state machine, payment execution, ElectroCo, AquaCo and TopUpNet adapters, hard cases 1, 2, 3 and 6, ADR-0003 |
 | 4. Events, reconciliation, DevOps | Seif Eldin Elgendy, also reviewer | RabbitMQ and notifications, reconciliation, mock billers, CI/CD, ElectroCo v2, NetCo, payment API wiring, hard cases 5 and 7 |
 
